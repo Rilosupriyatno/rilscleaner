@@ -1,7 +1,10 @@
 //! Snapshot proses, klasifikasi, dan penghentian paksa yang aman.
 
 use crate::safety::is_protected_process;
-use std::collections::HashSet;
+#[cfg(not(windows))]
+use crate::util::{TOOL_TIMEOUT, output_of};
+use crate::{gpu, ports};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::{
@@ -410,14 +413,14 @@ fn service_pids() -> HashSet<u32> {
         "--plain",
         "--no-legend",
     ];
-    let units = output_of("systemctl", &list).unwrap_or_default();
+    let units = output_of("systemctl", &list, TOOL_TIMEOUT).unwrap_or_default();
     let units = service_units(&units);
     if units.is_empty() {
         return HashSet::new();
     }
     let mut args = vec!["--user", "show", "--property=MainPID", "--value", "--"];
     args.extend(units);
-    output_of("systemctl", &args)
+    output_of("systemctl", &args, TOOL_TIMEOUT)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().parse().ok())
@@ -619,31 +622,19 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Keluaran perintah, atau `None` bila tidak ada atau gagal.
-#[cfg(not(windows))]
-fn output_of(program: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// PID yang punya jendela; `None` bila sistem tidak bisa memberi tahu.
 #[cfg(target_os = "macos")]
 fn window_pids() -> Option<HashSet<u32>> {
     Some(foreground_pids(&output_of(
         "/usr/bin/lsappinfo",
         &["list"],
+        TOOL_TIMEOUT,
     )?))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn window_pids() -> Option<HashSet<u32>> {
-    Some(wmctrl_pids(&output_of("wmctrl", &["-lp"])?))
+    Some(wmctrl_pids(&output_of("wmctrl", &["-lp"], TOOL_TIMEOUT)?))
 }
 
 #[cfg(windows)]
@@ -770,21 +761,28 @@ impl Sampler {
         let own_user = processes
             .get(&Pid::from_u32(std::process::id()))
             .and_then(|p| p.user_id());
+        let (ports, gpu) = (ports::listening(), gpu::per_process());
         let procs = processes
             .values()
             .filter(|p| p.thread_kind().is_none() && is_live(p))
-            .map(|p| self.describe(p, own_user))
+            .map(|p| self.describe(p, own_user, &ports, &gpu))
             .collect();
         Snapshot {
             procs,
             cpu_total: self.system.global_cpu_usage(),
             mem_used: self.system.used_memory(),
             mem_total: self.system.total_memory(),
-            gpu_total: None,
+            gpu_total: gpu::total(),
         }
     }
 
-    fn describe(&self, p: &Process, own_user: Option<&Uid>) -> ProcInfo {
+    fn describe(
+        &self,
+        p: &Process,
+        own_user: Option<&Uid>,
+        ports: &HashMap<u32, Vec<u16>>,
+        gpu: &HashMap<u32, f32>,
+    ) -> ProcInfo {
         let pid = p.pid().as_u32();
         let cmd: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
         let windows = self.windows.value.as_ref();
@@ -800,7 +798,8 @@ impl Sampler {
             start_time: p.start_time(),
             own_user: own_user.is_some() && p.user_id() == own_user,
             has_window: windows.is_some_and(|w| w.contains(&pid)),
-            // `ports` dan `gpu` diisi setelah modul ports/gpu tersedia.
+            ports: ports.get(&pid).cloned().unwrap_or_default(),
+            gpu: gpu.get(&pid).copied(),
             ..Default::default()
         };
         info.autostart = self.autostart.value.contains(&info);
@@ -1392,6 +1391,53 @@ mod tests {
         for (now, expected) in [(0, 0), (1000, 0), (0, 1000)] {
             let out = check_target(4242, &target(now), expected);
             assert!(matches!(out, Some(KillOutcome::Failed(_))), "{out:?}");
+        }
+    }
+
+    mod dev_server_ports {
+        use super::*;
+        use std::process::{Command, Stdio};
+
+        const LISTENER: &str = "RILSCLEANER_TEST_LISTEN";
+
+        /// Bukan tes: server palsu untuk tes di bawah; berhenti saat stdin ditutup.
+        #[test]
+        fn listen_helper() {
+            if std::env::var_os(LISTENER).is_some() {
+                let _socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+        }
+
+        /// Port harus sudah terisi saat tanda sisa agent dihitung.
+        #[test]
+        fn sampler_flags_background_dev_server_by_port() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir
+                .path()
+                .join(format!("node{}", std::env::consts::EXE_SUFFIX));
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let mut child = Command::new(&exe)
+                .args(["--exact", "procs::tests::dev_server_ports::listen_helper"])
+                .env(LISTENER, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut sampler = Sampler::new();
+            let server = (0..50).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                let procs = sampler.sample().procs;
+                procs
+                    .into_iter()
+                    .find(|p| p.pid == child.id() && !p.ports.is_empty())
+            });
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            let server = server.expect("port server tidak terdeteksi");
+            assert_eq!(server.ports.len(), 1);
+            assert!(!server.flags.orphan);
+            assert_eq!(server.flags.agent_leftover, server.flags.background);
         }
     }
 

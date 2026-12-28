@@ -239,7 +239,7 @@ fn run_batches(
 }
 
 #[cfg(any(windows, test))]
-fn powershell_path(system_root: Option<String>) -> String {
+pub(crate) fn powershell_path(system_root: Option<String>) -> String {
     let root = system_root
         .filter(|root| !root.is_empty())
         .unwrap_or_else(|| r"C:\Windows".to_string());
