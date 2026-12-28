@@ -119,6 +119,21 @@ const KNOWN_DIRS: &[&str] = &[
     "C:/Program Files (x86)",
 ];
 
+/// Yatim dari sini wajar: launchd/init memang induk layanan dan aplikasi.
+const SYSTEM_APP_DIRS: &[&str] = &[
+    "/System",
+    "/Applications",
+    "/Library",
+    "/usr/libexec",
+    "/usr/lib",
+    "/usr/sbin",
+    "/sbin",
+    "/lib",
+    "C:/Windows",
+    "C:/Program Files",
+    "C:/Program Files (x86)",
+];
+
 const KNOWN_HOME_DIRS: &[&str] = &["Applications", ".cargo/bin", ".local/bin"];
 
 /// Tandai proses hanya dari data di `p`; tidak menyentuh sistem.
@@ -129,13 +144,15 @@ pub fn classify(p: &ProcInfo, parent_alive: bool) -> ProcFlags {
 fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags {
     let adopted = matches!(p.ppid, None | Some(1)) || !parent_alive;
     let orphan = p.own_user && adopted && p.age_secs > ORPHAN_MIN_AGE_SECS;
+    let stray =
+        orphan && !p.has_window && !p.autostart && !p.exe.as_deref().is_some_and(is_system_or_app);
     let is_dev = names(p).any(|n| DEV_PROCESSES.contains(&n.as_str()));
     ProcFlags {
         background,
         autostart: p.autostart,
         unknown: p.exe.as_deref().is_some_and(|e| !in_known_dir(e)),
         orphan,
-        agent_leftover: orphan || (background && !p.ports.is_empty() && is_dev),
+        agent_leftover: stray || (background && !p.ports.is_empty() && is_dev),
         protected: refusal(p.pid, &p.name, p.exe.as_deref()).is_some(),
     }
 }
@@ -185,17 +202,24 @@ fn path_key(path: &str) -> String {
     }
 }
 
+fn is_system_or_app(exe: &Path) -> bool {
+    let exe = path_key(&exe.to_string_lossy());
+    SYSTEM_APP_DIRS.iter().any(|d| is_inside(&exe, d))
+}
+
+/// `exe` sudah berupa `path_key`.
+fn is_inside(exe: &str, dir: &str) -> bool {
+    exe.strip_prefix(&path_key(dir))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn in_known_dir(exe: &Path) -> bool {
     let exe = path_key(&exe.to_string_lossy());
-    let inside = |dir: &str| {
-        exe.strip_prefix(&path_key(dir))
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    KNOWN_DIRS.iter().any(|d| inside(d))
+    KNOWN_DIRS.iter().any(|d| is_inside(&exe, d))
         || dirs::home_dir().is_some_and(|home| {
             KNOWN_HOME_DIRS
                 .iter()
-                .any(|d| inside(&home.join(d).to_string_lossy()))
+                .any(|d| is_inside(&exe, &home.join(d).to_string_lossy()))
         })
 }
 
@@ -1009,6 +1033,63 @@ mod tests {
         let f = classify(&dev_server(), true);
         assert!(f.orphan && f.agent_leftover && f.background);
         assert!(!f.protected && !f.autostart);
+    }
+
+    #[test]
+    fn orphan_in_system_or_app_dir_is_not_leftover() {
+        for exe in [
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+            "/Applications/X.app/Contents/MacOS/X",
+            "/Library/Foo/helper",
+            "/usr/libexec/secd",
+            "/usr/sbin/cfprefsd",
+            "/usr/lib/systemd/systemd-resolved",
+            "/sbin/agetty",
+            "/lib/foo/food",
+            r"C:\Windows\System32\sihost.exe",
+            r"C:\Program Files\Foo\foo.exe",
+            r"C:\Program Files (x86)\Foo\foo.exe",
+        ] {
+            let mut p = with_exe(exe);
+            p.name = "helper".into();
+            p.ports.clear();
+            let f = classify(&p, true);
+            assert!(f.orphan && !f.agent_leftover, "{exe}");
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(!is_system_or_app(Path::new("/usr/bin/true")));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(is_system_or_app(Path::new("/applications/x.app/x")));
+    }
+
+    #[test]
+    fn orphan_elsewhere_is_leftover() {
+        let home = dirs::home_dir().unwrap();
+        for exe in [
+            std::env::temp_dir().join("t/a.out"),
+            home.join("project/target/debug/app"),
+            home.join("Library/x/app"),
+            "/usr/bin/python3".into(),
+            "/Systemx/a".into(),
+        ] {
+            let mut p = with_exe(exe.to_str().unwrap());
+            p.name = "app".into();
+            p.ports.clear();
+            assert!(classify(&p, true).agent_leftover, "{exe:?}");
+        }
+    }
+
+    #[test]
+    fn orphan_with_window_or_autostart_is_not_leftover() {
+        let mut p = with_exe("/tmp/app");
+        p.name = "app".into();
+        p.has_window = true;
+        let f = classify(&p, true);
+        assert!(f.orphan && !f.agent_leftover);
+        p.has_window = false;
+        p.autostart = true;
+        let f = classify(&p, true);
+        assert!(f.orphan && !f.agent_leftover);
     }
 
     #[test]
