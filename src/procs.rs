@@ -21,6 +21,8 @@ pub struct ProcInfo {
     pub mem: u64,
     pub gpu: Option<f32>,
     pub age_secs: u64,
+    /// Detik Unix saat proses mulai; pasangan `pid` untuk `kill_process`.
+    pub start_time: u64,
     pub own_user: bool,
     pub has_window: bool,
     pub autostart: bool,
@@ -795,6 +797,7 @@ impl Sampler {
             cpu: p.cpu_usage(),
             mem: p.memory(),
             age_secs: p.run_time(),
+            start_time: p.start_time(),
             own_user: own_user.is_some() && p.user_id() == own_user,
             has_window: windows.is_some_and(|w| w.contains(&pid)),
             // `ports` dan `gpu` diisi setelah modul ports/gpu tersedia.
@@ -840,7 +843,6 @@ fn refusal(pid: u32, name: &str, exe: Option<&Path>) -> Option<String> {
 struct Target {
     name: String,
     exe: Option<PathBuf>,
-    #[cfg(unix)]
     start_time: u64,
 }
 
@@ -859,23 +861,49 @@ fn lookup(pid: u32) -> Option<Target> {
     Some(Target {
         name: p.name().to_string_lossy().into_owned(),
         exe: p.exe().map(Path::to_path_buf),
-        #[cfg(unix)]
         start_time: p.start_time(),
     })
 }
 
+/// Di Linux waktu mulai dihitung dari waktu boot, yang bisa bergeser saat jam
+/// disetel; di OS lain nilainya tetap.
+fn same_start(a: u64, b: u64) -> bool {
+    let drift = if cfg!(any(windows, target_os = "macos")) {
+        0
+    } else {
+        2
+    };
+    a.abs_diff(b) <= drift
+}
+
+/// Alasan berhenti sebelum sinyal pertama: proses terlindung, atau `pid` kini
+/// dipakai proses lain daripada yang dipilih user.
+fn check_target(pid: u32, target: &Target, expected_start_time: u64) -> Option<KillOutcome> {
+    if let Some(reason) = refusal(pid, &target.name, target.exe.as_deref()) {
+        return Some(KillOutcome::Refused(reason));
+    }
+    if target.start_time == 0 || expected_start_time == 0 {
+        return Some(KillOutcome::Failed(
+            "waktu mulai proses tidak terbaca; mungkin butuh hak admin".into(),
+        ));
+    }
+    (!same_start(target.start_time, expected_start_time)).then_some(KillOutcome::AlreadyGone)
+}
+
 /// Hentikan satu proses: minta baik-baik, tunggu 2 detik, lalu paksa
 /// (Windows: langsung TerminateProcess). Memblokir; panggil dari thread latar.
-/// Proses terlindung ditolak sebelum ada sinyal yang dikirim.
-pub fn kill_process(pid: u32) -> KillOutcome {
+/// Proses terlindung ditolak sebelum ada sinyal yang dikirim. Bila waktu mulai
+/// berbeda dari `expected_start_time` (`ProcInfo::start_time`), PID sudah dipakai
+/// proses lain: hasilnya `AlreadyGone` dan proses itu tidak disentuh.
+pub fn kill_process(pid: u32, expected_start_time: u64) -> KillOutcome {
     match refusal(pid, "", None) {
         Some(reason) => KillOutcome::Refused(reason),
-        None => terminate(pid),
+        None => terminate(pid, expected_start_time),
     }
 }
 
 #[cfg(unix)]
-fn terminate(pid: u32) -> KillOutcome {
+fn terminate(pid: u32, expected_start_time: u64) -> KillOutcome {
     const UNIDENTIFIED: &str = "proses tidak bisa dikenali; mungkin butuh hak admin";
     let Some(target) = lookup(pid) else {
         // Sinyal 0 hanya memeriksa keberadaan.
@@ -889,8 +917,8 @@ fn terminate(pid: u32) -> KillOutcome {
     if target.name.is_empty() && target.exe.is_none() {
         return KillOutcome::Failed(UNIDENTIFIED.into());
     }
-    if let Some(reason) = refusal(pid, &target.name, target.exe.as_deref()) {
-        return KillOutcome::Refused(reason);
+    if let Some(outcome) = check_target(pid, &target, expected_start_time) {
+        return outcome;
     }
     match signal(pid, libc::SIGTERM) {
         Ok(()) => {}
@@ -948,15 +976,14 @@ fn exits_within(pid: u32, target: &Target, wait: Duration) -> bool {
     }
 }
 
-/// Proses yang sama masih hidup. Waktu mulai diberi toleransi karena di Linux
-/// dihitung dari waktu boot, yang bisa bergeser saat jam disetel.
+/// Proses yang sama masih hidup.
 #[cfg(unix)]
 fn is_running(pid: u32, target: &Target) -> bool {
-    lookup(pid).is_some_and(|now| now.start_time.abs_diff(target.start_time) <= 2)
+    lookup(pid).is_some_and(|now| same_start(now.start_time, target.start_time))
 }
 
 #[cfg(windows)]
-fn terminate(pid: u32) -> KillOutcome {
+fn terminate(pid: u32, expected_start_time: u64) -> KillOutcome {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
     };
@@ -989,8 +1016,8 @@ fn terminate(pid: u32) -> KillOutcome {
     let Some(target) = lookup(pid) else {
         return KillOutcome::AlreadyGone;
     };
-    if let Some(reason) = refusal(pid, &target.name, target.exe.as_deref()) {
-        return KillOutcome::Refused(reason);
+    if let Some(outcome) = check_target(pid, &target, expected_start_time) {
+        return outcome;
     }
     let exited = |wait: Duration| {
         // SAFETY: handle masih terbuka.
@@ -1331,7 +1358,7 @@ mod tests {
 
     #[test]
     fn kill_refuses_self() {
-        let out = kill_process(std::process::id());
+        let out = kill_process(std::process::id(), 0);
         assert!(matches!(out, KillOutcome::Refused(_)), "{out:?}");
     }
 
@@ -1345,6 +1372,27 @@ mod tests {
         assert!(refusal(4242, "WindowServer", None).is_some());
         assert!(refusal(4242, "x", Some("/usr/bin/gnome-shell".as_ref())).is_some());
         assert!(refusal(4242, "node", None).is_none());
+    }
+
+    #[test]
+    fn target_must_be_the_selected_process() {
+        let target = |start_time| Target {
+            name: "node".into(),
+            exe: None,
+            start_time,
+        };
+        assert_eq!(check_target(4242, &target(1000), 1000), None);
+        for expected in [900, 1100] {
+            assert_eq!(
+                check_target(4242, &target(1000), expected),
+                Some(KillOutcome::AlreadyGone)
+            );
+        }
+        // 0 = waktu mulai tidak terbaca, jadi identitas tidak bisa dipastikan.
+        for (now, expected) in [(0, 0), (1000, 0), (0, 1000)] {
+            let out = check_target(4242, &target(now), expected);
+            assert!(matches!(out, Some(KillOutcome::Failed(_))), "{out:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -1366,20 +1414,79 @@ mod tests {
             })
         }
 
+        fn started(child: &Child) -> u64 {
+            lookup(child.id()).unwrap().start_time
+        }
+
+        #[test]
+        fn kill_with_wrong_start_time_leaves_process_alone() {
+            let mut child = sleeper();
+            let real = started(&child);
+            let wrong = kill_process(child.id(), real - 100);
+            std::thread::sleep(Duration::from_millis(200));
+            let survived = child.try_wait().unwrap().is_none();
+            let right = kill_process(child.id(), real);
+            let exited = exits_soon(&mut child);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(wrong, KillOutcome::AlreadyGone);
+            assert!(survived);
+            assert_eq!(right, KillOutcome::Stopped);
+            assert!(exited);
+        }
+
+        const HELPER: &str = "RILSCLEANER_TEST_IDLE";
+
+        /// Bukan tes: badan proses anak untuk tes di bawah.
+        #[test]
+        fn idle_helper() {
+            if std::env::var_os(HELPER).is_some() {
+                println!("siap");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+
+        /// Salinan biner tes ini, dinamai seperti proses sistem macOS.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn kill_refuses_protected_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("WindowServer");
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let mut child = Command::new(&exe)
+                .args(["--exact", "procs::tests::kill::idle_helper", "--nocapture"])
+                .env(HELPER, "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let ready = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .any(|l| l.unwrap().contains("siap"));
+            let target = lookup(child.id());
+            let out = target.map(|t| kill_process(child.id(), t.start_time));
+            std::thread::sleep(Duration::from_millis(200));
+            let survived = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(ready && survived);
+            assert!(matches!(out, Some(KillOutcome::Refused(_))), "{out:?}");
+        }
+
         #[test]
         fn kill_gone_pid_is_already_gone() {
             let mut child = sleeper();
             child.kill().unwrap();
             child.wait().unwrap();
-            assert_eq!(kill_process(child.id()), KillOutcome::AlreadyGone);
+            assert_eq!(kill_process(child.id(), 1), KillOutcome::AlreadyGone);
         }
 
         #[test]
         fn kill_unreaped_child_is_already_gone() {
             let mut child = sleeper();
+            let started = started(&child);
             child.kill().unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            let out = kill_process(child.id());
+            let out = kill_process(child.id(), started);
             child.wait().unwrap();
             assert_eq!(out, KillOutcome::AlreadyGone);
         }
@@ -1387,7 +1494,7 @@ mod tests {
         #[test]
         fn kill_spawned_child_stops() {
             let mut child = sleeper();
-            let out = kill_process(child.id());
+            let out = kill_process(child.id(), started(&child));
             let exited = exits_soon(&mut child);
             let _ = child.kill();
             let _ = child.wait();
@@ -1407,7 +1514,7 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
             let start = Instant::now();
-            let out = kill_process(child.id());
+            let out = kill_process(child.id(), started(&child));
             let exited = exits_soon(&mut child);
             let _ = child.kill();
             let _ = child.wait();
