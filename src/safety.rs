@@ -21,6 +21,22 @@ const PROTECTED_TREES: &[&str] = &[
     "C:/Program Files/WindowsApps",
 ];
 
+/// Hanya foldernya sendiri yang dilindungi; isinya tetap boleh dihapus.
+const PROTECTED_EXACT: &[&str] = &[
+    "/Applications",
+    "/Library",
+    "/opt",
+    "/var",
+    "/lib",
+    "/lib64",
+    "/private",
+    "/private/var",
+    "C:/ProgramData",
+    "C:/Program Files",
+    "C:/Program Files (x86)",
+    "C:/Users",
+];
+
 /// Isinya boleh dihapus, foldernya sendiri tidak.
 const USR_LOCAL: &str = "/usr/local";
 
@@ -63,7 +79,8 @@ const PROTECTED_PROCESSES: &[&str] = &[
 /// `Some(alasan)` bila `p` tidak boleh dihapus.
 ///
 /// Path diperiksa dalam bentuk tertulis dan bentuk asli (canonical). Symlink
-/// di komponen terakhir tidak diikuti, karena yang dihapus hanya link-nya.
+/// di komponen terakhir tidak diikuti, karena yang dihapus hanya link-nya,
+/// kecuali path diakhiri pemisah atau "/." sehingga targetnya ikut diperiksa.
 /// Path relatif, atau berisi `..` yang tidak bisa diuraikan, ditolak.
 pub fn is_protected_path(p: &Path) -> Option<&'static str> {
     if !p.is_absolute() {
@@ -77,12 +94,25 @@ pub fn is_protected_path(p: &Path) -> Option<&'static str> {
         return Some("path berisi \"..\" yang tidak bisa diuraikan");
     }
     let real_home = home.canonicalize().unwrap_or_else(|_| home.clone());
-    let paths = [Some(p.to_path_buf()), real];
+    // "link/" dan "link/." membuat penghapusan mengikuti symlink ke targetnya.
+    let followed = if follows_final_link(p) {
+        p.canonicalize().ok()
+    } else {
+        None
+    };
+    let paths = [Some(p.to_path_buf()), real, followed];
     paths.iter().flatten().find_map(|path| {
         [&home, &real_home]
             .iter()
             .find_map(|h| check(&normalize(path), &normalize(h)))
     })
+}
+
+fn follows_final_link(p: &Path) -> bool {
+    let raw = p.as_os_str().as_encoded_bytes();
+    let separator = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
+    let raw = raw.strip_suffix(b".").unwrap_or(raw);
+    raw.last().is_some_and(separator)
 }
 
 /// Bentuk asli `p` tanpa mengikuti symlink di komponen terakhir.
@@ -163,6 +193,9 @@ fn check(path: &str, home: &str) -> Option<&'static str> {
     }
     if inside(path, &usr_local) {
         return None;
+    }
+    if PROTECTED_EXACT.iter().any(|d| path == fold(d)) {
+        return Some(SYSTEM);
     }
     PROTECTED_TREES.iter().map(|t| fold(t)).find_map(|tree| {
         if path == tree || inside(path, &tree) {
@@ -274,6 +307,48 @@ mod tests {
         }
         assert!(check("c:/users/a/appdata/local/temp/x", home).is_none());
         assert!(check("c:/program files/foo", home).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_with_trailing_separator_is_judged_by_its_target() {
+        let link = std::env::temp_dir().join(format!("rilscleaner-slash-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(home(), &link).unwrap();
+        let results: Vec<_> = ["/", "//", "/.", "/./"]
+            .iter()
+            .map(|suffix| {
+                let mut raw = link.clone().into_os_string();
+                raw.push(suffix);
+                (*suffix, is_protected_path(Path::new(&raw)))
+            })
+            .collect();
+        std::fs::remove_file(&link).unwrap();
+        for (suffix, result) in results {
+            assert!(result.is_some(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn protects_shared_folders_exactly_but_not_their_children() {
+        let home = fold("/home/a");
+        for (dir, child) in [
+            ("/Applications", "/Applications/Foo.app"),
+            ("/Library", "/Library/Foo"),
+            ("/opt", "/opt/foo"),
+            ("/var", "/var/folders/x"),
+            ("/lib", "/lib/foo"),
+            ("/lib64", "/lib64/foo"),
+            ("/private", "/private/tmp/x"),
+            ("/private/var", "/private/var/folders/x"),
+            ("C:/ProgramData", "C:/ProgramData/Foo"),
+            ("C:/Program Files", "C:/Program Files/Foo"),
+            ("C:/Program Files (x86)", "C:/Program Files (x86)/Foo"),
+            ("C:/Users", "C:/Users/Public"),
+        ] {
+            assert!(check(&fold(dir), &home).is_some(), "{dir}");
+            assert!(check(&fold(child), &home).is_none(), "{child}");
+        }
     }
 
     #[test]
