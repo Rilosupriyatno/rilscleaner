@@ -20,6 +20,14 @@ proses yang tertinggal, tanpa takut merusak sistem.
    saved state). "Hapus Paksa": hentikan prosesnya → hapus bundle/instalasi → hapus sisa.
 2. **File Besar** — pilih folder + batas ukuran (bawaan ≥ 500 MB), hasil urut terbesar. Tiap file
    diberi label bila sedang dibuka proses (nama + PID). "Hapus Paksa": hentikan proses pemakai → hapus.
+   **Identifikasi file** (permintaan user): tiap file diberi label **tersembunyi** (nama/folder
+   induk diawali titik, atau atribut hidden/system di Windows, atau flag `UF_HIDDEN` di macOS) dan
+   **jenis** (video, arsip, image disk, build artifact, log, database, dll. dari ekstensi +
+   folder seperti `target/`, `node_modules/`, `.venv/`). Filter: "hanya tersembunyi".
+   **File ganda**: mode "Cari Duplikat" di folder terpilih (ukuran minimum bawaan 1 MB) —
+   kelompokkan berdasarkan ukuran → hash 64 KB pertama → hash penuh (BLAKE3). Tiap grup menampilkan
+   semua salinan; bawaan mencentang semua kecuali yang paling lama (dianggap asli); minimal satu
+   salinan per grup wajib tersisa (ditegakkan di inti).
 3. **Monitor** — grafik live RAM/CPU/GPU, tabel proses yang bisa diurutkan, "Hentikan Paksa".
    Penanda "tanpa sepengetahuan user" (semua kriteria, sesuai jawaban user):
    - **Latar belakang**: proses tanpa jendela.
