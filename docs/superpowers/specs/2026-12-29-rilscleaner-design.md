@@ -1,0 +1,83 @@
+# RilsCleaner — Desain
+
+Tanggal: 2026-12-29 · Status: disetujui user
+
+## Maksud dan alasan
+
+Aplikasi pembersih desktop (Rust) untuk macOS, Windows, Linux. Alasan utama: user bekerja dengan
+AI agent yang kadang lupa menutup proses (dev server, watcher, test runner) dan meninggalkan sisa
+hasil test (folder temp, build artifact, file besar). User ingin satu tempat untuk melihat dan
+membersihkan semuanya dengan cepat, termasuk secara paksa.
+
+Sukses = dalam satu jendela user bisa (1) uninstall aplikasi sampai bersih, (2) menemukan dan
+menghapus file besar walau sedang dikunci proses, (3) melihat beban RAM/CPU/GPU dan mematikan
+proses yang tertinggal, tanpa takut merusak sistem.
+
+## Tujuan
+
+1. **Uninstaller paksa** — daftar aplikasi terpasang + ukuran total termasuk sisa. Detail aplikasi
+   menampilkan checklist semua sisa (cache, preferensi, log, support, launch agents/services,
+   saved state). "Hapus Paksa": hentikan prosesnya → hapus bundle/instalasi → hapus sisa.
+2. **File Besar** — pilih folder + batas ukuran (bawaan ≥ 500 MB), hasil urut terbesar. Tiap file
+   diberi label bila sedang dibuka proses (nama + PID). "Hapus Paksa": hentikan proses pemakai → hapus.
+3. **Monitor** — grafik live RAM/CPU/GPU, tabel proses yang bisa diurutkan, "Hentikan Paksa".
+   Penanda "tanpa sepengetahuan user" (semua kriteria, sesuai jawaban user):
+   - **Latar belakang**: proses tanpa jendela.
+   - **Auto-start**: terdaftar jalan saat login/boot (LaunchAgents/Daemons, Run keys/Startup/
+     Services, systemd user units/autostart).
+   - **Tidak dikenal**: bukan dari lokasi aplikasi/sistem yang wajar.
+   - **Yatim (orphan)** *(usulan saya, karena kasus AI agent)*: induknya sudah mati
+     (diadopsi PID 1/launchd/init), dari user sendiri, umur > beberapa menit — tipikal dev server
+     atau test runner yang ditinggal agent. Juga tampilkan port yang sedang di-listen.
+   - Filter cepat "Sisa agent" = yatim ∪ (latar belakang & listen port & proses dev seperti
+     node/python/cargo/deno/bun/java).
+
+## Bukan tujuan
+
+- Antivirus/deteksi malware, optimasi registry, "RAM booster", jadwal otomatis, pembersih browser.
+- GPU per proses di macOS (tak ada API publik) — Mac hanya total GPU.
+
+## Anti-tujuan (gagal walau jalan)
+
+- Menghapus/mematikan sesuatu yang merusak sistem atau data user tanpa konfirmasi jelas.
+- UI yang membingungkan atau aksi paksa tanpa ringkasan apa yang akan hilang.
+
+## Batasan dan pengaman
+
+- Hapus bawaan → **Trash/Recycle Bin**; opsi "hapus permanen" eksplisit.
+- Daftar lindung: folder sistem inti (/System, /usr, C:\Windows, /bin, dll.), root home itu sendiri,
+  dan proses sistem inti (PID 0/1, kernel_task, WindowServer, launchd, csrss, systemd, explorer, dll.)
+  tidak bisa dihapus/dihentikan. RilsCleaner tidak bisa mematikan dirinya sendiri.
+- Setiap aksi paksa minta konfirmasi dengan ringkasan (jumlah file, ukuran, proses yang dihentikan).
+- Hentikan proses: SIGTERM dulu, tunggu singkat, lalu SIGKILL (Windows: TerminateProcess).
+- Butuh hak admin → minta elevasi hanya untuk aksi itu (macOS: osascript "with administrator
+  privileges"; Linux: pkexec; Windows: runas). Gagal → pesan jelas, tidak diam.
+- Pemindaian berjalan di thread latar; UI tidak membeku; pemindaian bisa dibatalkan.
+
+## Pendekatan yang dipertimbangkan
+
+1. **eframe/egui native (dipilih)** — sama dengan rilshub milik user; satu binary kecil, cepat,
+   lintas OS, tanpa webview. Trade-off: tampilan perlu dipoles manual.
+2. Tauri + web UI — lebih mudah dibuat cantik, tapi tambah toolchain JS dan webview per OS.
+3. Iced/Slint — native juga, tapi beda dari pola proyek user yang sudah ada.
+
+Dipilih (1) karena mengikuti rilshub dan meminimalkan dependensi.
+
+## Keputusan "cara membuat" (keputusan saya, boleh dikoreksi)
+
+- Rust edition 2024, crate `rilscleaner`, binary `rilscleaner`.
+- `eframe` (versi seperti rilshub), `sysinfo` (proses/CPU/RAM), `trash` (Recycle/Trash),
+  `walkdir`, `dirs`, `anyhow`. GPU: NVML via `nvml-wrapper` opsional di Win/Linux, sisanya baca
+  sumber OS (Linux sysfs amdgpu/intel, macOS IOKit `PerformanceStatistics` lewat `ioreg`).
+- File terkunci: macOS/Linux via `lsof`/`/proc/*/fd`; Windows via Restart Manager API.
+- Port listen: `lsof -iTCP -sTCP:LISTEN` (mac), `/proc/net/tcp` (Linux), `netstat -ano` (Windows).
+- Logika inti (deteksi sisa, aturan lindung, klasifikasi proses) di modul murni yang dites unit;
+  GUI tipis di atasnya.
+- Tampilan: sidebar kiri 3 tab, tema gelap, aksen gradasi teal→ungu; ikon sapu berkilau dibuat
+  dengan skrip seperti `rilshub/assets/make_icon.py`.
+- Instalasi seperti rilshub: `scripts/install-macos.sh` (bundle .app di /Applications +
+  .icns), `install-linux.sh` (.desktop + ikon), `install-windows.ps1` (shortcut Start Menu + .ico).
+
+## Diserahkan ke pembangun
+
+Struktur modul, pola heuristik pencarian sisa per OS, ambang umur proses yatim, detail tata letak.
