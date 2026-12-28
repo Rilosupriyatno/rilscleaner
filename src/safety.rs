@@ -1,0 +1,289 @@
+//! Aturan lindung: path dan proses yang tidak boleh dihapus atau dihentikan.
+
+use std::path::{Component, Path, PathBuf};
+
+const SYSTEM: &str = "folder sistem";
+
+/// Folder ini beserta seluruh isinya dilindungi.
+const PROTECTED_TREES: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/private/etc", // tujuan asli /etc di macOS
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/Library/Apple",
+    "C:/Windows",
+    "C:/Program Files/WindowsApps",
+];
+
+/// Isinya boleh dihapus, foldernya sendiri tidak.
+const USR_LOCAL: &str = "/usr/local";
+
+const HOME_CHILDREN: &[&str] = &[
+    "Library",
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Music",
+    "Movies",
+    "Videos",
+    "AppData",
+    ".config",
+    ".local",
+    ".cache",
+];
+
+const PROTECTED_PROCESSES: &[&str] = &[
+    "kernel_task",
+    "launchd",
+    "WindowServer",
+    "loginwindow",
+    "systemd",
+    "init",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "smss.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "Xorg",
+    "gnome-shell",
+    "kwin_x11",
+    "kwin_wayland",
+];
+
+/// `Some(alasan)` bila `p` tidak boleh dihapus.
+///
+/// Path diperiksa dalam bentuk tertulis dan bentuk asli (canonical). Symlink
+/// di komponen terakhir tidak diikuti, karena yang dihapus hanya link-nya.
+/// Path relatif, atau berisi `..` yang tidak bisa diuraikan, ditolak.
+pub fn is_protected_path(p: &Path) -> Option<&'static str> {
+    if !p.is_absolute() {
+        return Some("path tidak absolut");
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Some("folder home tidak diketahui");
+    };
+    let real = resolve(p);
+    if real.is_none() && p.components().any(|c| c == Component::ParentDir) {
+        return Some("path berisi \"..\" yang tidak bisa diuraikan");
+    }
+    let real_home = home.canonicalize().unwrap_or_else(|_| home.clone());
+    let paths = [Some(p.to_path_buf()), real];
+    paths.iter().flatten().find_map(|path| {
+        [&home, &real_home]
+            .iter()
+            .find_map(|h| check(&normalize(path), &normalize(h)))
+    })
+}
+
+/// Bentuk asli `p` tanpa mengikuti symlink di komponen terakhir.
+fn resolve(p: &Path) -> Option<PathBuf> {
+    // `components()` membuang "/" di akhir yang akan membuat symlink diikuti.
+    let p: PathBuf = p.components().collect();
+    if p.symlink_metadata().ok()?.is_symlink() {
+        Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))
+    } else {
+        p.canonicalize().ok()
+    }
+}
+
+/// Samakan bentuk path: pemisah "/", tanpa awalan verbatim Windows, tanpa "/"
+/// berlebih, dan huruf kecil di OS yang tidak membedakan besar-kecil huruf.
+fn normalize(p: &Path) -> String {
+    let mut s = p.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s = s.replace('\\', "/");
+        if let Some(rest) = s.strip_prefix("//?/UNC/") {
+            s = format!("//{rest}");
+        } else if let Some(rest) = s.strip_prefix("//?/") {
+            s = rest.to_string();
+        }
+    }
+    let unc = if cfg!(windows) && s.starts_with("//") {
+        "/"
+    } else {
+        ""
+    };
+    let parts: Vec<&str> = s
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let root = if s.starts_with('/') { "/" } else { "" };
+    fold(&format!("{unc}{root}{}", parts.join("/")))
+}
+
+fn fold(s: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// `path` berada di dalam `dir` (tidak termasuk `dir` itu sendiri).
+fn inside(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir.trim_end_matches('/'))
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+/// Aturan murni atas path dan home yang sudah dinormalkan.
+fn check(path: &str, home: &str) -> Option<&'static str> {
+    let drive_root = path.len() == 2 && path.ends_with(':');
+    let share_root = path
+        .strip_prefix("//")
+        .is_some_and(|rest| rest.split('/').count() <= 2);
+    if path == "/" || path.is_empty() || drive_root || share_root {
+        return Some("root drive");
+    }
+    if path == home {
+        return Some("folder home");
+    }
+    // Menghapus induknya berarti ikut menghapus isi yang dilindungi.
+    if inside(home, path) {
+        return Some("berisi folder home");
+    }
+    if HOME_CHILDREN
+        .iter()
+        .any(|c| path == format!("{}/{}", home.trim_end_matches('/'), fold(c)))
+    {
+        return Some("folder standar di home");
+    }
+    let usr_local = fold(USR_LOCAL);
+    if path == usr_local {
+        return Some(SYSTEM);
+    }
+    if inside(path, &usr_local) {
+        return None;
+    }
+    PROTECTED_TREES.iter().map(|t| fold(t)).find_map(|tree| {
+        if path == tree || inside(path, &tree) {
+            Some(SYSTEM)
+        } else if inside(&tree, path) {
+            Some("berisi folder sistem")
+        } else {
+            None
+        }
+    })
+}
+
+/// `Some(alasan)` bila proses tidak boleh dihentikan.
+pub fn is_protected_process(pid: u32, name: &str) -> Option<&'static str> {
+    if matches!(pid, 0 | 1 | 4) {
+        Some("proses inti sistem")
+    } else if pid == std::process::id() {
+        Some("RilsCleaner sendiri")
+    } else if PROTECTED_PROCESSES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(name))
+    {
+        Some("proses inti sistem")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn home() -> std::path::PathBuf {
+        dirs::home_dir().unwrap()
+    }
+
+    #[test]
+    fn protects_home_root_and_standard_home_children() {
+        assert!(is_protected_path(&home()).is_some());
+        assert!(is_protected_path(Path::new("/")).is_some());
+        assert!(is_protected_path(&home().join("Library")).is_some());
+        assert!(is_protected_path(&home().join("Library/Caches/foo")).is_none());
+        assert!(is_protected_path(&home().join("Downloads/.hidden.bin")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protects_system_folders_but_not_usr_local_contents() {
+        assert!(is_protected_path(Path::new("/usr/bin")).is_some());
+        assert!(is_protected_path(Path::new("/etc/hosts")).is_some());
+        assert!(is_protected_path(Path::new("/usr/local/lib/foo")).is_none());
+        assert!(is_protected_path(Path::new("/usr/local")).is_some());
+        assert!(is_protected_path(Path::new("/usrdata/x")).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protects_windows_folder() {
+        assert!(is_protected_path(Path::new(r"C:\Windows\System32")).is_some());
+    }
+
+    #[test]
+    fn protects_folders_that_contain_protected_ones() {
+        for dir in home().ancestors().skip(1) {
+            assert!(is_protected_path(dir).is_some(), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_relative_and_dotdot_paths_that_cannot_be_resolved() {
+        assert!(is_protected_path(Path::new("")).is_some());
+        assert!(is_protected_path(Path::new("tidak/ada")).is_some());
+        assert!(is_protected_path(&home().join("tidak-ada-xyz/../..")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_judged_as_the_link_but_paths_through_it_as_the_target() {
+        let link = std::env::temp_dir().join(format!("rilscleaner-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/usr", &link).unwrap();
+        let itself = is_protected_path(&link);
+        let through = is_protected_path(&link.join("bin"));
+        std::fs::remove_file(&link).unwrap();
+        assert!(itself.is_none());
+        assert!(through.is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ignores_case_on_macos() {
+        assert!(is_protected_path(Path::new("/SYSTEM/Library")).is_some());
+    }
+
+    #[test]
+    fn windows_rules_apply_to_normalized_paths() {
+        let home = "c:/users/a";
+        for p in [
+            "c:",
+            "c:/windows/system32",
+            "c:/program files",
+            "c:/program files/windowsapps/x",
+            "c:/users",
+            "c:/users/a/appdata",
+            "//server/share",
+        ] {
+            assert!(check(p, home).is_some(), "{p}");
+        }
+        assert!(check("c:/users/a/appdata/local/temp/x", home).is_none());
+        assert!(check("c:/program files/foo", home).is_none());
+    }
+
+    #[test]
+    fn protects_core_processes_and_itself() {
+        assert!(is_protected_process(0, "x").is_some());
+        assert!(is_protected_process(1, "launchd").is_some());
+        assert!(is_protected_process(4, "System").is_some());
+        assert!(is_protected_process(std::process::id(), "rilscleaner").is_some());
+        assert!(is_protected_process(4242, "WindowServer").is_some());
+        assert!(is_protected_process(4242, "Explorer.EXE").is_some());
+        assert!(is_protected_process(4242, "node").is_none());
+    }
+}
