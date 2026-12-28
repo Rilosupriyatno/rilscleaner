@@ -18,8 +18,15 @@ proses yang tertinggal, tanpa takut merusak sistem.
 1. **Uninstaller paksa** — daftar aplikasi terpasang + ukuran total termasuk sisa. Detail aplikasi
    menampilkan checklist semua sisa (cache, preferensi, log, support, launch agents/services,
    saved state). "Hapus Paksa": hentikan prosesnya → hapus bundle/instalasi → hapus sisa.
+   **Sisa aplikasi yang sudah terhapus** (permintaan user): bagian "Sisa Yatim" di tab Uninstaller —
+   entri di folder sisa (Application Support, Caches, Preferences, AppData, ~/.config, dll.) yang
+   tidak cocok dengan aplikasi terpasang mana pun dan bukan milik sistem (com.apple.*, Microsoft,
+   folder standar OS, folder tool CLI yang masih ada di PATH). Ditampilkan dengan ukuran & terakhir
+   diubah, **tidak tercentang secara bawaan** (heuristik bisa salah), bisa dihapus.
 2. **File Besar** — pilih folder + batas ukuran (bawaan ≥ 500 MB), hasil urut terbesar. Tiap file
    diberi label bila sedang dibuka proses (nama + PID). "Hapus Paksa": hentikan proses pemakai → hapus.
+   **File lama** (permintaan user): mode "File Lama" — file yang tidak dibuka/diubah lebih dari
+   N hari (bawaan 180, pakai max(mtime, atime)), ukuran minimum bawaan 10 MB, bisa dihapus.
    **Identifikasi file** (permintaan user): tiap file diberi label **tersembunyi** (nama/folder
    induk diawali titik, atau atribut hidden/system di Windows, atau flag `UF_HIDDEN` di macOS) dan
    **jenis** (video, arsip, image disk, build artifact, log, database, dll. dari ekstensi +

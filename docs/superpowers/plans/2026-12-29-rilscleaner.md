@@ -167,9 +167,11 @@ assert!(is_protected_process(4242, "node").is_none());
 
 **Interfaces:**
 - Produces:
-  - `struct BigFile { pub path: PathBuf, pub size: u64, pub modified: Option<SystemTime> }`
+  - `struct BigFile { pub path: PathBuf, pub size: u64, pub modified: Option<SystemTime>, pub last_used: Option<SystemTime> }` (last_used = max(mtime, atime))
+  - `struct ScanFilter { pub min_bytes: u64, pub older_than_days: Option<u32> }`
   - `struct ScanResult { pub files: Vec<BigFile>, pub skipped: usize }` — urut berdasarkan ukuran, terbesar dulu
-  - `fn scan_large(root: &Path, min_bytes: u64, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> ScanResult`
+  - `fn scan_large(root: &Path, filter: &ScanFilter, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> ScanResult`
+  - `const OLD_DEFAULT_DAYS: u32 = 180; const OLD_DEFAULT_MIN_BYTES: u64 = 10 * 1024 * 1024;`
   - `fn openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>>` (pid, nama)
   - `const DEFAULT_MIN_BYTES: u64 = 500 * 1024 * 1024;`
 
@@ -177,6 +179,7 @@ assert!(is_protected_process(4242, "node").is_none());
   - `finds_and_sorts_large`: file 2 MB dan 1 MB, min 1 MB → urut [2MB, 1MB]; file 10 KB tidak ikut.
   - `does_not_follow_symlinks` (unix): symlink ke dir berisi file 2 MB di luar root → tidak terhitung.
   - `skips_unreadable_dirs` (unix): subdir chmod 000 → `skipped >= 1` dan file lain tetap ditemukan (kembalikan izinnya di akhir test).
+  - `older_than_filters_recent`: dua file 2 MB, satu dengan mtime & atime diset 200 hari lalu (`File::set_times`) → filter `older_than_days: Some(180)` hanya mengembalikan yang lama.
   - `cancel_stops_early`: cancel=true sejak awal → files kosong.
   - `openers_sees_own_open_file` (unix): buka file dari test → hasil berisi `std::process::id()`.
 - [ ] **Step 2:** `cargo test files` → FAIL.
@@ -222,11 +225,16 @@ assert!(is_protected_process(4242, "node").is_none());
   - `fn is_leftover_of(app: &InstalledApp, candidate_name: &str) -> bool` (murni)
   - `fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf>` (anak langsung + satu tingkat lebih dalam di tiap root, tanpa path terlindung)
   - `fn app_processes(app: &InstalledApp, procs: &[ProcInfo]) -> Vec<u32>` (exe di dalam `location`)
+  - `struct OrphanLeftover { pub path: PathBuf, pub size: u64, pub modified: Option<SystemTime> }`
+  - `fn is_system_entry(name: &str) -> bool` (murni)
+  - `fn find_orphan_leftovers(apps: &[InstalledApp], roots: &[PathBuf]) -> Vec<OrphanLeftover>` — anak langsung tiap root yang tidak `is_leftover_of` aplikasi mana pun, bukan `is_system_entry`, bukan terlindung, dan namanya bukan perintah yang ada di PATH; urut ukuran terbesar (ukuran diisi pemanggil di latar seperti `size`, fungsi ini isi 0)
 
 - [ ] **Step 1: Tulis test gagal**:
   - `bundle_id_exact`: app id `com.foo.Bar` cocok dengan `com.foo.Bar`, `com.foo.Bar.plist`, `com.foo.Bar.savedState`, `com.foo.Bar.helper`; tidak cocok dengan `com.foo.Barista`.
   - `name_component_exact`: app "Notes" cocok dengan `Notes`, `notes`; tidak cocok dengan `MyNotesApp`, `notes-backup`.
   - `name_with_spaces`: "Visual Studio Code" cocok dengan `Visual Studio Code` dan `visual-studio-code`, `VisualStudioCode`.
+  - `orphans_exclude_installed_and_system`: root tempdir berisi `com.foo.Bar/`, `com.apple.Safari/`, `Microsoft/`, `com.gone.OldApp/`, `.DS_Store`, `git/` (git ada di PATH); apps = [Bar] → hanya `com.gone.OldApp`.
+  - `system_entries`: `is_system_entry` true untuk `com.apple.x`, `Apple`, `Microsoft`, `CrashReporter`, `.DS_Store`, `.localized`, `fontconfig`, `systemd`, `Packages`, `Temp`; false untuk `com.gone.OldApp`, `Slack`.
   - `find_leftovers_tempdir`: root tempdir berisi `com.foo.Bar/`, `Bar/`, `Other/` → menghasilkan dua yang pertama.
 - [ ] **Step 2:** `cargo test apps` → FAIL.
 - [ ] **Step 3: Implementasi.** Normalisasi nama: huruf kecil, buang spasi/`-`/`_`/`.`; cocok bila sama dengan nama yang dinormalisasi, atau kandidat == id / diawali `id + "."`. Daftar aplikasi: macOS `/Applications`, `~/Applications` (`*.app`, id dari `Contents/Info.plist` `CFBundleIdentifier` via `plutil -extract CFBundleIdentifier raw`); Windows registry `HKLM/HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` (DisplayName, InstallLocation, UninstallString) lewat crate `winreg`; Linux `/usr/share/applications`, `~/.local/share/applications` `.desktop` (Name, Exec; id = nama file), plus `flatpak list --app --columns=application` dan `snap list` bila ada. Root sisa: macOS `~/Library/{Application Support,Caches,Preferences,Logs,Saved Application State,Containers,Group Containers,HTTPStorages,WebKit,LaunchAgents}`, `/Library/{Application Support,Caches,LaunchAgents,LaunchDaemons,Preferences}`; Windows `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `%LOCALAPPDATA%\Programs`; Linux `~/.config`, `~/.local/share`, `~/.cache`, `~/.var/app`. Hitung `size` di thread latar oleh pemanggil (jangan di `list_apps`; isi 0).
@@ -253,8 +261,8 @@ assert!(is_protected_process(4242, "node").is_none());
 **Interfaces:**
 - Consumes: `apps::*`, `files::*`, `remove::*`, `procs::kill_process`, `gui::Confirm`
 
-- [ ] **Step 1: Uninstaller.** Kiri: daftar aplikasi + cari + ukuran (dihitung bertahap di latar). Kanan: detail aplikasi — lokasi, proses berjalan, checklist sisa (path + ukuran, semua tercentang). Tombol "Hapus Paksa" → `Confirm` (jumlah item, total ukuran, proses yang akan dihentikan, centang "hapus permanen") → kill semua `app_processes` → `remove_paths` (lokasi aplikasi + sisa yang dicentang) → bila ada `failed` karena izin, tawarkan "Coba dengan izin admin" → `remove_paths_elevated`. Windows: bila `uninstaller` ada, jalankan dulu uninstaller resmi (tunggu sampai selesai), lalu bersihkan sisa. Ringkasan di akhir: dibebaskan X, gagal Y.
-- [ ] **Step 2: File Besar.** Pemilih folder (bawaan: home; tombol pintas Downloads, /tmp atau %TEMP%, Development), slider ukuran minimum (100 MB–10 GB, bawaan 500 MB), Scan/Batal + progress jumlah file; tabel (path, ukuran, diubah, "dipakai oleh: node (1234)") dengan checkbox; "Tampilkan di Finder/Explorer"; "Hapus Paksa terpilih" → `Confirm` → kill pemakai file → `remove_paths`. Kolom Jenis + badge "tersembunyi" (ikon 👁‍🗨), chip filter "Hanya tersembunyi" dan per jenis. Sakelar mode di atas: **File Besar | Duplikat**. Mode Duplikat menampilkan grup yang bisa dibuka-tutup (ukuran × jumlah salinan, "terbuang X"), salinan terlama ditandai "asli" dan tidak tercentang; tombol hapus memanggil `validate_selection` dulu, dan bila gagal tombol nonaktif disertai alasan.
+- [ ] **Step 1: Uninstaller.** Kiri: daftar aplikasi + cari + ukuran (dihitung bertahap di latar). Kanan: detail aplikasi — lokasi, proses berjalan, checklist sisa (path + ukuran, semua tercentang). Tombol "Hapus Paksa" → `Confirm` (jumlah item, total ukuran, proses yang akan dihentikan, centang "hapus permanen") → kill semua `app_processes` → `remove_paths` (lokasi aplikasi + sisa yang dicentang) → bila ada `failed` karena izin, tawarkan "Coba dengan izin admin" → `remove_paths_elevated`. Di atas daftar aplikasi ada entri khusus **"Sisa Yatim (aplikasi sudah terhapus)"** → panel kanan menampilkan `find_orphan_leftovers` (path, ukuran, terakhir diubah), semuanya **tidak tercentang** secara bawaan, dengan tombol "Hapus terpilih" → `Confirm` → `remove_paths`. Windows: bila `uninstaller` ada, jalankan dulu uninstaller resmi (tunggu sampai selesai), lalu bersihkan sisa. Ringkasan di akhir: dibebaskan X, gagal Y.
+- [ ] **Step 2: File Besar.** Pemilih folder (bawaan: home; tombol pintas Downloads, /tmp atau %TEMP%, Development), slider ukuran minimum (100 MB–10 GB, bawaan 500 MB), Scan/Batal + progress jumlah file; tabel (path, ukuran, diubah, "dipakai oleh: node (1234)") dengan checkbox; "Tampilkan di Finder/Explorer"; "Hapus Paksa terpilih" → `Confirm` → kill pemakai file → `remove_paths`. Kolom Jenis + badge "tersembunyi" (ikon 👁‍🗨), chip filter "Hanya tersembunyi" dan per jenis. Sakelar mode di atas: **File Besar | File Lama | Duplikat**. File Lama = `scan_large` dengan `older_than_days` (slider 30–1095 hari, bawaan 180) dan min 10 MB, kolom "terakhir dipakai". Mode Duplikat menampilkan grup yang bisa dibuka-tutup (ukuran × jumlah salinan, "terbuang X"), salinan terlama ditandai "asli" dan tidak tercentang; tombol hapus memanggil `validate_selection` dulu, dan bila gagal tombol nonaktif disertai alasan.
 - [ ] **Step 3: Verifikasi:** `cargo build` tanpa warning; buat `~/rilscleaner-test/big.bin` 600 MB dan tahan terbuka (`tail -f big.bin &`) → scan menampilkan file itu dengan "dipakai oleh: tail"; Hapus Paksa menghentikan tail dan memindahkan file ke Trash. Uninstall aplikasi dummy (`/Applications/Dummy.app` + `~/Library/Caches/com.example.dummy`) → keduanya hilang. Ambil screenshot.
 - [ ] **Step 4:** Commit `feat: tab Uninstaller & File Besar`.
 
