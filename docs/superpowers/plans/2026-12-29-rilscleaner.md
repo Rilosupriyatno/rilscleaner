@@ -129,7 +129,7 @@ assert!(is_protected_process(4242, "node").is_none());
   - `fn classify(p: &ProcInfo, parent_alive: bool) -> ProcFlags` (murni)
   - `struct Sampler` dengan `fn new() -> Self`, `fn sample(&mut self) -> Snapshot`; `struct Snapshot { pub procs: Vec<ProcInfo>, pub cpu_total: f32, pub mem_used: u64, pub mem_total: u64, pub gpu_total: Option<f32> }`
   - `enum KillOutcome { Stopped, Killed, AlreadyGone, Refused(String), Failed(String) }`
-  - `fn kill_process(pid: u32) -> KillOutcome`
+  - `fn kill_process(pid: u32, expected_start_time: u64) -> KillOutcome` (ProcInfo punya `start_time: u64`; beda start time → AlreadyGone)
 
 - [ ] **Step 1: Tulis test gagal**:
   - `orphan_dev_server_is_agent_leftover`: ppid=Some(1), name "node", own_user, age 300, ports [3000], has_window false → `orphan && agent_leftover && background`.
@@ -250,7 +250,7 @@ assert!(is_protected_process(4242, "node").is_none());
 - Produces: `gui::run() -> eframe::Result<()>`; `gui::Confirm { title, lines: Vec<String>, permanent_toggle: bool, on_ok }` — dialog konfirmasi yang dipakai bersama oleh Task 8.
 
 - [ ] **Step 1:** Tema: gelap, latar `#14161c`, panel `#1c1f27`, aksen gradasi teal `#2dd4bf` → ungu `#8b5cf6`, sudut membulat 8 px, font 14 px. Sidebar kiri (180 px) berisi tombol tab ber-ikon: "🧹 Uninstaller", "📦 File Besar", "📊 Monitor"; bawaan membuka Monitor.
-- [ ] **Step 2:** Monitor: thread sampler mengirim `Snapshot` tiap 1 detik lewat mpsc; tiga kartu (CPU %, RAM terpakai/total, GPU % atau "—") dengan sparkline 60 titik; chip filter: Semua / Sisa agent / Latar belakang / Auto-start / Tidak dikenal / Yatim; kotak cari; tabel yang bisa diurutkan (Nama, PID, CPU, RAM, GPU, Port, Umur, Label); proses terlindung abu-abu tanpa tombol. Tombol "Hentikan Paksa" per baris + "Hentikan semua yang terfilter" → `Confirm` → `kill_process`, hasilnya ditampilkan sebagai toast (AlreadyGone → "sudah berhenti").
+- [ ] **Step 2:** Monitor: thread sampler mengirim `Snapshot` tiap 1 detik lewat mpsc; tiga kartu (CPU %, RAM terpakai/total, GPU % atau "—") dengan sparkline 60 titik; chip filter: Semua / Sisa agent / Latar belakang / Auto-start / Tidak dikenal / Yatim; kotak cari; tabel yang bisa diurutkan (Nama, PID, CPU, RAM, GPU, Port, Umur, Label); proses terlindung abu-abu tanpa tombol. Tombol "Hentikan Paksa" per baris + "Hentikan semua yang terfilter" → `Confirm` → `kill_process(p.pid, p.start_time)`, hasilnya ditampilkan sebagai toast (AlreadyGone → "sudah berhenti").
 - [ ] **Step 3: Verifikasi:** `cargo build` bersih tanpa warning; jalankan `cargo run`, spawn `python3 -m http.server 8765 &` lalu `disown` dari terminal yang kemudian ditutup → setelah 2 menit muncul di filter "Sisa agent" dengan port 8765; tombol hentikan berhasil. Ambil screenshot.
 - [ ] **Step 4:** Commit `feat: GUI shell & tab Monitor`.
 
