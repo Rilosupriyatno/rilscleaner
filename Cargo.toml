@@ -14,8 +14,11 @@ name = "rilscleaner"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1.0.105"
 dirs = "7.0.0"
 eframe = "0.29"
+trash = "5.4.2"
+walkdir = "3.1.1"
 
 [profile.release]
 opt-level = "z"
@@ -23,3 +26,6 @@ lto = true
 strip = true
 codegen-units = 1
 panic = "abort"
+
+[dev-dependencies]
+tempfile = "3.27.0"
