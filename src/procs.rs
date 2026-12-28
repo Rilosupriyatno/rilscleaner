@@ -1,0 +1,1323 @@
+//! Snapshot proses, klasifikasi, dan penghentian paksa yang aman.
+
+use crate::safety::is_protected_process;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use sysinfo::{
+    Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, Uid, UpdateKind,
+};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    pub name: String,
+    pub exe: Option<PathBuf>,
+    pub cmd: String,
+    /// Persen dari satu inti CPU; bisa lebih dari 100.
+    pub cpu: f32,
+    /// Byte memori residen.
+    pub mem: u64,
+    pub gpu: Option<f32>,
+    pub age_secs: u64,
+    pub own_user: bool,
+    pub has_window: bool,
+    pub autostart: bool,
+    pub ports: Vec<u16>,
+    pub flags: ProcFlags,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcFlags {
+    pub background: bool,
+    pub autostart: bool,
+    pub unknown: bool,
+    pub orphan: bool,
+    pub agent_leftover: bool,
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub procs: Vec<ProcInfo>,
+    pub cpu_total: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub gpu_total: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillOutcome {
+    /// Berhenti sendiri setelah diminta (SIGTERM).
+    Stopped,
+    /// Dihentikan paksa (SIGKILL / TerminateProcess).
+    Killed,
+    AlreadyGone,
+    Refused(String),
+    Failed(String),
+}
+
+const ORPHAN_MIN_AGE_SECS: u64 = 120;
+const WINDOWS_TTL: Duration = Duration::from_secs(5);
+const AUTOSTART_TTL: Duration = Duration::from_secs(30);
+#[cfg(unix)]
+const TERM_WAIT: Duration = Duration::from_secs(2);
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Nama proses dev untuk filter "Sisa agent".
+const DEV_PROCESSES: &[&str] = &[
+    "node",
+    "python",
+    "python3",
+    "cargo",
+    "rustc",
+    "deno",
+    "bun",
+    "java",
+    "ruby",
+    "go",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uvicorn",
+    "gunicorn",
+    "vite",
+    "next-server",
+    "esbuild",
+    "playwright",
+    "chromedriver",
+];
+
+/// Program lain yang hanya menjalankan skrip/perintah milik orang lain.
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "perl",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "rundll32",
+];
+
+const KNOWN_DIRS: &[&str] = &[
+    "/Applications",
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/Library",
+    "/snap",
+    "C:/Windows",
+    "C:/Program Files",
+    "C:/Program Files (x86)",
+];
+
+const KNOWN_HOME_DIRS: &[&str] = &["Applications", ".cargo/bin", ".local/bin"];
+
+/// Tandai proses hanya dari data di `p`; tidak menyentuh sistem.
+pub fn classify(p: &ProcInfo, parent_alive: bool) -> ProcFlags {
+    classify_as(p, parent_alive, !p.has_window)
+}
+
+fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags {
+    let adopted = matches!(p.ppid, None | Some(1)) || !parent_alive;
+    let orphan = p.own_user && adopted && p.age_secs > ORPHAN_MIN_AGE_SECS;
+    let is_dev = names(p).any(|n| DEV_PROCESSES.contains(&n.as_str()));
+    ProcFlags {
+        background,
+        autostart: p.autostart,
+        unknown: p.exe.as_deref().is_some_and(|e| !in_known_dir(e)),
+        orphan,
+        agent_leftover: orphan || (background && !p.ports.is_empty() && is_dev),
+        protected: refusal(p.pid, &p.name, p.exe.as_deref()).is_some(),
+    }
+}
+
+/// Nama proses dan nama berkas exe-nya, dalam bentuk baku. Keduanya perlu
+/// karena program bisa mengganti nama prosesnya (node menjadi "MainThread").
+fn names(p: &ProcInfo) -> impl Iterator<Item = String> {
+    let exe = p.exe.as_deref().map(|e| file_name(&e.to_string_lossy()));
+    [Some(base_name(&p.name)), exe.map(|n| base_name(&n))]
+        .into_iter()
+        .flatten()
+}
+
+/// Huruf kecil, tanpa ".exe" dan tanpa keterangan ("next-server (v15)").
+fn base_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    let name = name.split(" (").next().unwrap_or_default();
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    // "python3.12" adalah python3.
+    match name.strip_prefix("python3.") {
+        Some(minor) if minor.bytes().all(|b| b.is_ascii_digit()) => "python3".into(),
+        _ => name.to_string(),
+    }
+}
+
+/// Komponen terakhir path Unix maupun Windows.
+fn file_name(path: &str) -> String {
+    let path = slashes(path);
+    path.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// Ubah "\" menjadi "/" hanya untuk path Windows; di Unix "\" bagian dari nama.
+fn slashes(path: &str) -> String {
+    if path.as_bytes().get(1) == Some(&b':') || path.starts_with(r"\\") {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
+fn path_key(path: &str) -> String {
+    let path = slashes(path);
+    if cfg!(any(windows, target_os = "macos")) {
+        path.to_lowercase()
+    } else {
+        path
+    }
+}
+
+fn in_known_dir(exe: &Path) -> bool {
+    let exe = path_key(&exe.to_string_lossy());
+    let inside = |dir: &str| {
+        exe.strip_prefix(&path_key(dir))
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    KNOWN_DIRS.iter().any(|d| inside(d))
+        || dirs::home_dir().is_some_and(|home| {
+            KNOWN_HOME_DIRS
+                .iter()
+                .any(|d| inside(&home.join(d).to_string_lossy()))
+        })
+}
+
+/// Program yang terdaftar jalan otomatis.
+#[derive(Debug, Clone)]
+struct AutostartEntry {
+    program: String,
+    args: Vec<String>,
+    /// Tujuan asli `program` bila berupa symlink (mis. Homebrew `opt/`).
+    real: Option<String>,
+}
+
+impl AutostartEntry {
+    fn new(program: &str, args: Vec<String>) -> Self {
+        let real = Path::new(program)
+            .is_absolute()
+            .then(|| std::fs::canonicalize(program).ok())
+            .flatten()
+            .map(|p| p.to_string_lossy().into_owned());
+        Self {
+            program: program.to_string(),
+            args,
+            real,
+        }
+    }
+
+    /// Lewati pembungkus `env A=1 ...` dan kode field .desktop (`%U`).
+    fn from_argv(argv: Vec<String>) -> Option<Self> {
+        let mut argv = argv.into_iter().peekable();
+        if argv.peek().is_some_and(|p| file_name(p) == "env") {
+            argv.next();
+            while argv.next_if(|a| a.contains('=')).is_some() {}
+        }
+        let program = argv.next().filter(|p| !p.is_empty())?;
+        let args = argv
+            .filter(|a| !(a.len() == 2 && a.starts_with('%')))
+            .collect();
+        Some(Self::new(&program, args))
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn from_command(command: &str) -> Option<Self> {
+        let command = command.trim();
+        // Registry Windows sering berisi path berspasi tanpa tanda kutip.
+        let lower = command.to_ascii_lowercase();
+        if command.as_bytes().get(1) == Some(&b':')
+            && let Some(end) = lower.find(".exe").map(|i| i + 4)
+            && matches!(command.as_bytes().get(end), None | Some(b' '))
+        {
+            return Some(Self::new(&command[..end], split_args(&command[end..])));
+        }
+        Self::from_argv(split_args(command))
+    }
+
+    fn matches(&self, p: &ProcInfo) -> bool {
+        let is_runner = |name: &str| DEV_PROCESSES.contains(&name) || SHELLS.contains(&name);
+        let exe = p.exe.as_deref().map(|e| path_key(&e.to_string_lossy()));
+        let is_path = self.program.contains(['/', '\\']);
+        let same_program = if is_path {
+            exe.is_some_and(|e| {
+                e == path_key(&self.program)
+                    || self.real.as_deref().is_some_and(|r| e == path_key(r))
+            })
+        } else {
+            names(p).any(|n| n == base_name(&self.program))
+        };
+        if same_program {
+            // Exe interpreter dipakai banyak proses; pembedanya argumen.
+            let runner = is_runner(&base_name(&file_name(&self.program)));
+            return !runner
+                || (!self.args.is_empty() && contains_word(&p.cmd, &self.args.join(" ")));
+        }
+        is_path && names(p).any(|n| is_runner(&n)) && contains_word(&p.cmd, &self.program)
+    }
+}
+
+/// `word` ada di `text` dan dibatasi spasi, tanda kutip, atau ujung teks.
+fn contains_word(text: &str, word: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '"' || c == '\'');
+    !word.is_empty()
+        && text.match_indices(word).any(|(i, _)| {
+            edge(text[..i].chars().next_back()) && edge(text[i + word.len()..].chars().next())
+        })
+}
+
+/// Pecah baris perintah pada spasi di luar tanda kutip ganda.
+#[cfg(any(not(target_os = "macos"), test))]
+fn split_args(command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    for c in command.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            current.get_or_insert_default();
+        } else if c.is_whitespace() && !quoted {
+            args.extend(current.take());
+        } else {
+            current.get_or_insert_default().push(c);
+        }
+    }
+    args.extend(current);
+    args
+}
+
+/// Daftar program autostart, ditambah PID layanan yang sudah pasti.
+#[derive(Debug, Default)]
+struct Autostart {
+    entries: Vec<AutostartEntry>,
+    pids: HashSet<u32>,
+}
+
+impl Autostart {
+    fn contains(&self, p: &ProcInfo) -> bool {
+        self.pids.contains(&p.pid) || self.entries.iter().any(|e| e.matches(p))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_autostart() -> Autostart {
+    let user = dirs::home_dir().map(|h| h.join("Library/LaunchAgents"));
+    let entries = [
+        user,
+        Some("/Library/LaunchAgents".into()),
+        Some("/Library/LaunchDaemons".into()),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|dir| files_in(&dir))
+    .filter_map(|path| launchd_entry(&plist::Value::from_file(path).ok()?))
+    .collect();
+    Autostart {
+        entries,
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_entry(job: &plist::Value) -> Option<AutostartEntry> {
+    let job = job.as_dictionary()?;
+    if job.get("Disabled").and_then(|v| v.as_boolean()) == Some(true) {
+        return None;
+    }
+    let mut argv: Vec<String> = job
+        .get("ProgramArguments")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_string().map(String::from))
+        .collect();
+    // `Program` menggantikan argumen pertama.
+    if let Some(program) = job.get("Program").and_then(|v| v.as_string()) {
+        argv.splice(..argv.len().min(1), [program.to_string()]);
+    }
+    AutostartEntry::from_argv(argv)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn read_autostart() -> Autostart {
+    let entries = dirs::config_dir()
+        .map(|c| files_in(&c.join("autostart")))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "desktop"))
+        .filter_map(|p| desktop_entry(&std::fs::read_to_string(p).ok()?))
+        .collect();
+    Autostart {
+        entries,
+        pids: service_pids(),
+    }
+}
+
+/// PID utama layanan systemd user yang sedang berjalan.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn service_pids() -> HashSet<u32> {
+    let list = [
+        "--user",
+        "list-units",
+        "--type=service",
+        "--state=running",
+        "--plain",
+        "--no-legend",
+    ];
+    let units = output_of("systemctl", &list).unwrap_or_default();
+    let units = service_units(&units);
+    if units.is_empty() {
+        return HashSet::new();
+    }
+    let mut args = vec!["--user", "show", "--property=MainPID", "--value", "--"];
+    args.extend(units);
+    output_of("systemctl", &args)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+/// Unit `app-*` dibuat desktop untuk aplikasi yang dibuka user sendiri,
+/// kecuali yang berasal dari folder autostart.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn service_units(list: &str) -> Vec<&str> {
+    list.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|u| u.ends_with(".service"))
+        .filter(|u| !u.starts_with("app-") || u.contains("@autostart"))
+        .collect()
+}
+
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn desktop_entry(text: &str) -> Option<AutostartEntry> {
+    let main = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['));
+    let mut exec = None;
+    for line in main {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (key.trim(), value.trim()) {
+            ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false") => return None,
+            ("Exec", value) => exec = Some(value),
+            _ => {}
+        }
+    }
+    AutostartEntry::from_command(exec?)
+}
+
+#[cfg(windows)]
+fn read_autostart() -> Autostart {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+    let commands = [
+        (HKEY_CURRENT_USER, RUN),
+        (HKEY_LOCAL_MACHINE, RUN),
+        (HKEY_LOCAL_MACHINE, RUN_32),
+    ]
+    .into_iter()
+    .flat_map(|(root, key)| registry_strings(root, key))
+    .filter_map(|c| AutostartEntry::from_command(&expand_env(&c, |n| std::env::var(n).ok())));
+
+    const STARTUP: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+    let startup = [
+        dirs::config_dir(),
+        std::env::var_os("ProgramData").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|dir| files_in(&dir.join(STARTUP)))
+    .filter_map(|path| {
+        let is_link = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        let program = if is_link {
+            shortcut_target(&std::fs::read(&path).ok()?)?
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        Some(AutostartEntry::new(&program, Vec::new()))
+    });
+    Autostart {
+        entries: commands.chain(startup).collect(),
+        ..Default::default()
+    }
+}
+
+/// Semua nilai teks di satu kunci registry.
+#[cfg(windows)]
+fn registry_strings(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Vec<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+    };
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: `key` diakhiri nol dan `handle` valid untuk ditulisi.
+    if unsafe { RegOpenKeyExW(root, key.as_ptr(), 0, KEY_READ, &mut handle) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut values = Vec::new();
+    let mut name = vec![0u16; 16384];
+    let mut data = vec![0u16; 32768];
+    for index in 0.. {
+        let mut name_len = name.len() as u32;
+        let mut data_len = (data.len() * 2) as u32;
+        let mut kind = 0;
+        // SAFETY: semua penunjuk menunjuk buffer hidup dengan panjang yang benar.
+        let status = unsafe {
+            RegEnumValueW(
+                handle,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut data_len,
+            )
+        };
+        match status {
+            ERROR_SUCCESS if kind == REG_SZ || kind == REG_EXPAND_SZ => {
+                let text = &data[..data_len as usize / 2];
+                let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+                values.push(String::from_utf16_lossy(&text[..end]));
+            }
+            ERROR_SUCCESS | ERROR_MORE_DATA => {}
+            _ => break,
+        }
+    }
+    // SAFETY: `handle` dibuka di atas dan hanya ditutup sekali.
+    unsafe { RegCloseKey(handle) };
+    values
+}
+
+/// Ganti `%NAMA%` dengan nilainya; yang tidak dikenal dibiarkan.
+#[cfg(any(windows, test))]
+fn expand_env(text: &str, var: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let value = after
+            .find('%')
+            .and_then(|end| Some((var(&after[..end])?, end)));
+        if let Some((value, end)) = value {
+            out.push_str(&value);
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out + rest
+}
+
+/// Path tujuan berkas .lnk (LocalBasePath di struktur LinkInfo, MS-SHLLINK).
+#[cfg(any(windows, test))]
+fn shortcut_target(link: &[u8]) -> Option<String> {
+    let u32_at = |bytes: &[u8], at: usize| {
+        let raw = bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(raw.try_into().ok()?) as usize)
+    };
+    const HEADER: usize = 0x4C;
+    if u32_at(link, 0)? != HEADER {
+        return None;
+    }
+    let flags = u32_at(link, 0x14)?;
+    let mut info_at = HEADER;
+    if flags & 1 != 0 {
+        let len = link.get(HEADER..HEADER + 2)?;
+        info_at += 2 + usize::from(u16::from_le_bytes(len.try_into().ok()?));
+    }
+    if flags & 2 == 0 {
+        return None;
+    }
+    let info = link.get(info_at..)?;
+    if u32_at(info, 8)? & 1 == 0 {
+        return None;
+    }
+    // Versi Unicode hanya ada bila header LinkInfo cukup panjang.
+    if u32_at(info, 4)? >= 0x24 {
+        let units = info
+            .get(u32_at(info, 0x1C)?..)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|c| *c != 0);
+        return Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or('?'))
+                .collect(),
+        );
+    }
+    let path = info.get(u32_at(info, 0x10)?..)?;
+    let path = path.split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(path).into_owned())
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .collect()
+}
+
+/// Keluaran perintah, atau `None` bila tidak ada atau gagal.
+#[cfg(not(windows))]
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// PID yang punya jendela; `None` bila sistem tidak bisa memberi tahu.
+#[cfg(target_os = "macos")]
+fn window_pids() -> Option<HashSet<u32>> {
+    Some(foreground_pids(&output_of(
+        "/usr/bin/lsappinfo",
+        &["list"],
+    )?))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn window_pids() -> Option<HashSet<u32>> {
+    Some(wmctrl_pids(&output_of("wmctrl", &["-lp"])?))
+}
+
+#[cfg(windows)]
+fn window_pids() -> Option<HashSet<u32>> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    unsafe extern "system" fn visit(window: HWND, pids: LPARAM) -> i32 {
+        // SAFETY: `pids` adalah HashSet milik pemanggil, hidup selama EnumWindows.
+        unsafe {
+            if IsWindowVisible(window) != 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                (*(pids as *mut HashSet<u32>)).insert(pid);
+            }
+        }
+        1
+    }
+    let mut pids = HashSet::new();
+    // SAFETY: `visit` hanya dipanggil selama EnumWindows berjalan.
+    let ok = unsafe { EnumWindows(Some(visit), &raw mut pids as LPARAM) };
+    (ok != 0).then_some(pids)
+}
+
+/// Aplikasi biasa (ada di Dock) dari keluaran `lsappinfo list`.
+#[cfg(any(target_os = "macos", test))]
+fn foreground_pids(list: &str) -> HashSet<u32> {
+    list.lines()
+        .filter(|l| l.contains("type=\"Foreground\""))
+        .filter_map(|l| l.trim_start().strip_prefix("pid = "))
+        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+/// Kolom ketiga `wmctrl -lp` adalah PID (0 = tidak diketahui).
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn wmctrl_pids(list: &str) -> HashSet<u32> {
+    list.lines()
+        .filter_map(|l| l.split_whitespace().nth(2)?.parse().ok())
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn has_tty(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| stat_has_tty(&s))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn has_tty(_pid: u32) -> bool {
+    false
+}
+
+/// Kolom `tty_nr` di /proc/PID/stat. Nama proses bisa berisi ")" dan spasi,
+/// jadi hitung dari ")" terakhir: state, ppid, pgrp, session, tty_nr.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn stat_has_tty(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(4))
+        .is_some_and(|tty| tty != "0")
+}
+
+/// Nilai yang mahal dibaca, disegarkan paling sering setiap `ttl`.
+#[derive(Default)]
+struct Cached<T> {
+    value: T,
+    read_at: Option<Instant>,
+}
+
+impl<T> Cached<T> {
+    fn refresh(&mut self, ttl: Duration, read: impl FnOnce() -> T) {
+        if self.read_at.is_none_or(|at| at.elapsed() >= ttl) {
+            self.value = read();
+            self.read_at = Some(Instant::now());
+        }
+    }
+}
+
+/// Pengambil snapshot. CPU dihitung dari selisih dua `sample` berurutan, jadi
+/// snapshot pertama berisi 0. Lambat; panggil dari thread latar.
+pub struct Sampler {
+    system: System,
+    windows: Cached<Option<HashSet<u32>>>,
+    autostart: Cached<Autostart>,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let mut system = System::new();
+        system.refresh_cpu_usage();
+        Self {
+            system,
+            windows: Cached::default(),
+            autostart: Cached::default(),
+        }
+    }
+
+    pub fn sample(&mut self) -> Snapshot {
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                // Selalu dibaca ulang karena exec() mengganti isinya.
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
+        );
+        self.windows.refresh(WINDOWS_TTL, window_pids);
+        self.autostart.refresh(AUTOSTART_TTL, read_autostart);
+
+        let processes = self.system.processes();
+        let own_user = processes
+            .get(&Pid::from_u32(std::process::id()))
+            .and_then(|p| p.user_id());
+        let procs = processes
+            .values()
+            .filter(|p| p.thread_kind().is_none() && is_live(p))
+            .map(|p| self.describe(p, own_user))
+            .collect();
+        Snapshot {
+            procs,
+            cpu_total: self.system.global_cpu_usage(),
+            mem_used: self.system.used_memory(),
+            mem_total: self.system.total_memory(),
+            gpu_total: None,
+        }
+    }
+
+    fn describe(&self, p: &Process, own_user: Option<&Uid>) -> ProcInfo {
+        let pid = p.pid().as_u32();
+        let cmd: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
+        let windows = self.windows.value.as_ref();
+        let mut info = ProcInfo {
+            pid,
+            ppid: p.parent().map(Pid::as_u32),
+            name: p.name().to_string_lossy().into_owned(),
+            exe: p.exe().map(Path::to_path_buf),
+            cmd: cmd.join(" "),
+            cpu: p.cpu_usage(),
+            mem: p.memory(),
+            age_secs: p.run_time(),
+            own_user: own_user.is_some() && p.user_id() == own_user,
+            has_window: windows.is_some_and(|w| w.contains(&pid)),
+            // `ports` dan `gpu` diisi setelah modul ports/gpu tersedia.
+            ..Default::default()
+        };
+        info.autostart = self.autostart.value.contains(&info);
+        // Tanpa daftar jendela, terminal yang terpasang berarti masih dipakai.
+        let background = !info.has_window && (windows.is_some() || !has_tty(pid));
+        info.flags = classify_as(&info, self.parent_alive(p), background);
+        info
+    }
+
+    /// Induk aslinya masih hidup, bukan pengadopsi (launchd/init/systemd user)
+    /// dan bukan proses baru yang memakai ulang PID induk.
+    fn parent_alive(&self, p: &Process) -> bool {
+        let parent = p.parent().and_then(|pid| self.system.process(pid));
+        parent.is_some_and(|parent| {
+            let adopter = ["launchd", "init", "systemd"]
+                .iter()
+                .any(|n| parent.name() == *n);
+            is_live(parent) && !adopter && parent.start_time() <= p.start_time()
+        })
+    }
+}
+
+fn is_live(p: &Process) -> bool {
+    !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+}
+
+/// Alasan proses ini tidak boleh dihentikan.
+fn refusal(pid: u32, name: &str, exe: Option<&Path>) -> Option<String> {
+    // Di Unix, PID negatif berarti grup proses atau semua proses.
+    if cfg!(unix) && i32::try_from(pid).is_err() {
+        return Some("PID tidak valid".into());
+    }
+    let exe_name = exe.map(|e| file_name(&e.to_string_lossy()));
+    is_protected_process(pid, name)
+        .or_else(|| is_protected_process(pid, &exe_name?))
+        .map(String::from)
+}
+
+#[derive(Debug, Clone)]
+struct Target {
+    name: String,
+    exe: Option<PathBuf>,
+    #[cfg(unix)]
+    start_time: u64,
+}
+
+/// Baca keadaan terkini satu proses; zombie dianggap sudah tidak ada.
+fn lookup(pid: u32) -> Option<Target> {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always),
+    );
+    let p = system.process(pid).filter(|p| is_live(p))?;
+    Some(Target {
+        name: p.name().to_string_lossy().into_owned(),
+        exe: p.exe().map(Path::to_path_buf),
+        #[cfg(unix)]
+        start_time: p.start_time(),
+    })
+}
+
+/// Hentikan satu proses: minta baik-baik, tunggu 2 detik, lalu paksa
+/// (Windows: langsung TerminateProcess). Memblokir; panggil dari thread latar.
+/// Proses terlindung ditolak sebelum ada sinyal yang dikirim.
+pub fn kill_process(pid: u32) -> KillOutcome {
+    match refusal(pid, "", None) {
+        Some(reason) => KillOutcome::Refused(reason),
+        None => terminate(pid),
+    }
+}
+
+#[cfg(unix)]
+fn terminate(pid: u32) -> KillOutcome {
+    const UNIDENTIFIED: &str = "proses tidak bisa dikenali; mungkin butuh hak admin";
+    let Some(target) = lookup(pid) else {
+        // Sinyal 0 hanya memeriksa keberadaan.
+        return match signal(pid, 0) {
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                KillOutcome::Failed(UNIDENTIFIED.into())
+            }
+            _ => KillOutcome::AlreadyGone,
+        };
+    };
+    if target.name.is_empty() && target.exe.is_none() {
+        return KillOutcome::Failed(UNIDENTIFIED.into());
+    }
+    if let Some(reason) = refusal(pid, &target.name, target.exe.as_deref()) {
+        return KillOutcome::Refused(reason);
+    }
+    match signal(pid, libc::SIGTERM) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return KillOutcome::AlreadyGone,
+        Err(e) => return KillOutcome::Failed(signal_reason(&e)),
+    }
+    // Pemeriksaan terakhir sekaligus memastikan PID belum dipakai proses lain.
+    if exits_within(pid, &target, TERM_WAIT) {
+        return KillOutcome::Stopped;
+    }
+    match signal(pid, libc::SIGKILL) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return KillOutcome::Stopped,
+        Err(e) => return KillOutcome::Failed(signal_reason(&e)),
+    }
+    if exits_within(pid, &target, KILL_WAIT) {
+        KillOutcome::Killed
+    } else {
+        KillOutcome::Failed("proses belum berhenti setelah dipaksa".into())
+    }
+}
+
+/// `pid` sudah lolos `refusal`, jadi selalu positif dan bukan 0/1.
+#[cfg(unix)]
+fn signal(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
+    // SAFETY: kill() tidak menyentuh memori proses ini.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn signal_reason(e: &std::io::Error) -> String {
+    if e.raw_os_error() == Some(libc::EPERM) {
+        "tidak punya izin; butuh hak admin".into()
+    } else {
+        e.to_string()
+    }
+}
+
+#[cfg(unix)]
+fn exits_within(pid: u32, target: &Target, wait: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if !is_running(pid, target) {
+            return true;
+        }
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Proses yang sama masih hidup. Waktu mulai diberi toleransi karena di Linux
+/// dihitung dari waktu boot, yang bisa bergeser saat jam disetel.
+#[cfg(unix)]
+fn is_running(pid: u32, target: &Target) -> bool {
+    lookup(pid).is_some_and(|now| now.start_time.abs_diff(target.start_time) <= 2)
+}
+
+#[cfg(windows)]
+fn terminate(pid: u32) -> KillOutcome {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: handle dibuka oleh OpenProcess dan hanya ditutup di sini.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let failed = |e: std::io::Error| KillOutcome::Failed(e.to_string());
+
+    // SAFETY: tidak ada penunjuk yang diberikan.
+    let raw = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            KillOutcome::AlreadyGone
+        } else {
+            failed(e)
+        };
+    }
+    let handle = Handle(raw);
+    // Selama handle terbuka PID tidak dipakai ulang, jadi nama yang dibaca di
+    // sini pasti milik proses yang akan dihentikan. OpenProcess membulatkan PID
+    // ke kelipatan 4; `lookup` hanya menerima PID yang persis sama.
+    let Some(target) = lookup(pid) else {
+        return KillOutcome::AlreadyGone;
+    };
+    if let Some(reason) = refusal(pid, &target.name, target.exe.as_deref()) {
+        return KillOutcome::Refused(reason);
+    }
+    let exited = |wait: Duration| {
+        // SAFETY: handle masih terbuka.
+        unsafe { WaitForSingleObject(handle.0, wait.as_millis() as u32) == WAIT_OBJECT_0 }
+    };
+    if exited(Duration::ZERO) {
+        return KillOutcome::AlreadyGone;
+    }
+    // SAFETY: handle masih terbuka dan punya hak PROCESS_TERMINATE.
+    if unsafe { TerminateProcess(handle.0, 1) } == 0 {
+        return failed(std::io::Error::last_os_error());
+    }
+    if exited(KILL_WAIT) {
+        KillOutcome::Killed
+    } else {
+        KillOutcome::Failed("proses belum berhenti setelah dipaksa".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev_server() -> ProcInfo {
+        ProcInfo {
+            pid: 4242,
+            ppid: Some(1),
+            name: "node".into(),
+            own_user: true,
+            age_secs: 300,
+            ports: vec![3000],
+            ..Default::default()
+        }
+    }
+
+    fn with_exe(exe: &str) -> ProcInfo {
+        ProcInfo {
+            exe: Some(exe.into()),
+            ..dev_server()
+        }
+    }
+
+    #[test]
+    fn orphan_dev_server_is_agent_leftover() {
+        let f = classify(&dev_server(), true);
+        assert!(f.orphan && f.agent_leftover && f.background);
+        assert!(!f.protected && !f.autostart);
+    }
+
+    #[test]
+    fn orphan_when_parent_missing_or_dead() {
+        let mut p = dev_server();
+        p.ppid = None;
+        assert!(classify(&p, false).orphan);
+        p.ppid = Some(777);
+        assert!(classify(&p, false).orphan);
+        assert!(!classify(&p, true).orphan);
+    }
+
+    #[test]
+    fn young_orphan_not_flagged() {
+        let mut p = dev_server();
+        p.age_secs = 30;
+        assert!(!classify(&p, true).orphan);
+        p.age_secs = 120;
+        assert!(!classify(&p, true).orphan);
+        p.age_secs = 121;
+        assert!(classify(&p, true).orphan);
+    }
+
+    #[test]
+    fn other_user_not_orphan() {
+        let mut p = dev_server();
+        p.own_user = false;
+        assert!(!classify(&p, true).orphan);
+    }
+
+    #[test]
+    fn attached_dev_server_needs_port_and_no_window() {
+        let mut p = dev_server();
+        p.ppid = Some(777);
+        assert!(classify(&p, true).agent_leftover);
+        p.name = "Node.EXE".into();
+        assert!(classify(&p, true).agent_leftover);
+        p.name = "MainThread".into();
+        assert!(!classify(&p, true).agent_leftover);
+        p.exe = Some("/usr/bin/node".into());
+        assert!(classify(&p, true).agent_leftover);
+        p.has_window = true;
+        assert!(!classify(&p, true).agent_leftover);
+        p.has_window = false;
+        p.ports.clear();
+        assert!(!classify(&p, true).agent_leftover);
+    }
+
+    #[test]
+    fn unknown_when_exe_outside_known_dirs() {
+        let home = dirs::home_dir().unwrap();
+        let unknown = |exe: &str| classify(&with_exe(exe), true).unknown;
+        assert!(unknown("/Users/x/tmp/a.out"));
+        assert!(unknown("/usrlocal/evil"));
+        assert!(unknown(r"C:\Users\x\Temp\a.exe"));
+        assert!(!unknown("/Applications/Foo.app/Contents/MacOS/Foo"));
+        assert!(!unknown("/usr/bin/true"));
+        assert!(!unknown(r"C:\Windows\System32\svchost.exe"));
+        assert!(!unknown(r"C:\Program Files (x86)\Foo\foo.exe"));
+        assert!(!unknown(home.join(".cargo/bin/cargo").to_str().unwrap()));
+        assert!(!classify(&dev_server(), true).unknown);
+    }
+
+    #[test]
+    fn marks_protected_and_autostart() {
+        let mut p = dev_server();
+        p.name = "WindowServer".into();
+        p.autostart = true;
+        let f = classify(&p, true);
+        assert!(f.protected && f.autostart);
+    }
+
+    #[test]
+    fn autostart_needs_same_program() {
+        let e = AutostartEntry::new("/opt/x/agent", vec!["--daemon".into()]);
+        assert!(e.matches(&with_exe("/opt/x/agent")));
+        assert!(!e.matches(&with_exe("/opt/y/agent")));
+        let by_name = AutostartEntry::new("node-agent", vec![]);
+        let mut p = dev_server();
+        assert!(!by_name.matches(&p));
+        p.name = "node-agent".into();
+        assert!(by_name.matches(&p));
+    }
+
+    #[test]
+    fn autostart_interpreter_needs_same_script() {
+        let e = AutostartEntry::new("/usr/bin/node", vec!["/srv/router.js".into()]);
+        let mut p = with_exe("/usr/bin/node");
+        p.cmd = "node /tmp/leftover.js".into();
+        assert!(!e.matches(&p));
+        p.cmd = "node /srv/router.js".into();
+        assert!(e.matches(&p));
+
+        let script = AutostartEntry::new("/srv/run.sh", vec![]);
+        let mut p = with_exe("/bin/bash");
+        p.cmd = "/bin/bash /srv/run.sh".into();
+        assert!(script.matches(&p));
+        p.cmd = "/bin/bash /srv/other.sh".into();
+        assert!(!script.matches(&p));
+    }
+
+    #[test]
+    fn splits_command_lines() {
+        let split = |s: &str| {
+            let e = AutostartEntry::from_command(s).unwrap();
+            (e.program, e.args)
+        };
+        assert_eq!(
+            split(r#""C:\Program Files\A\a.exe" --min x"#),
+            (
+                r"C:\Program Files\A\a.exe".into(),
+                vec!["--min".into(), "x".into()]
+            )
+        );
+        assert_eq!(split(r"C:\My App\a.EXE /s").0, r"C:\My App\a.EXE");
+        assert_eq!(
+            split("env A=1 foo --bg %U"),
+            ("foo".into(), vec!["--bg".into()])
+        );
+        assert!(AutostartEntry::from_command("  ").is_none());
+    }
+
+    #[test]
+    fn reads_desktop_entries() {
+        let e = desktop_entry("[Desktop Entry]\nName=A\nExec=/opt/a/a --hidden\n").unwrap();
+        assert_eq!(e.program, "/opt/a/a");
+        assert!(desktop_entry("[Desktop Entry]\nExec=a\nHidden=true\n").is_none());
+        assert!(desktop_entry("[Desktop Entry]\nName=A\n").is_none());
+    }
+
+    #[test]
+    fn service_units_skip_apps_opened_by_user() {
+        let list = "pipewire.service loaded active running X\napp-firefox@1.service loaded\napp-foo@autostart.service loaded\n";
+        assert_eq!(
+            service_units(list),
+            ["pipewire.service", "app-foo@autostart.service"]
+        );
+    }
+
+    #[test]
+    fn expands_windows_variables() {
+        let var = |n: &str| (n == "A").then(|| r"C:\A".to_string());
+        assert_eq!(expand_env(r"%A%\x.exe 5% %B%", var), r"C:\A\x.exe 5% %B%");
+    }
+
+    #[test]
+    fn reads_shortcut_target() {
+        let mut link = vec![0u8; 0x4C];
+        link[0] = 0x4C;
+        link[0x14] = 3;
+        link.extend([2, 0, 9, 9]); // IDList 2 byte
+        let mut info = vec![0u8; 0x1C];
+        info[4] = 0x1C;
+        info[8] = 1;
+        info[0x10] = 0x1C;
+        info.extend(b"C:\\A b\\a.exe\0sisa");
+        link.extend(&info);
+        assert_eq!(shortcut_target(&link).unwrap(), r"C:\A b\a.exe");
+        for len in 0..link.len() - info.len() + 0x14 {
+            assert_eq!(shortcut_target(&link[..len]), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_launchd_jobs() {
+        let job = |body: &str| {
+            let xml = format!("<plist version=\"1.0\"><dict>{body}</dict></plist>");
+            launchd_entry(&plist::Value::from_reader_xml(xml.as_bytes()).unwrap())
+        };
+        let args =
+            "<key>ProgramArguments</key><array><string>a</string><string>-x</string></array>";
+        let e = job(args).unwrap();
+        assert_eq!((e.program.as_str(), e.args), ("a", vec!["-x".to_string()]));
+        let e = job(&format!("<key>Program</key><string>/opt/b</string>{args}")).unwrap();
+        assert_eq!(
+            (e.program.as_str(), e.args),
+            ("/opt/b", vec!["-x".to_string()])
+        );
+        assert!(job(&format!("<key>Disabled</key><true/>{args}")).is_none());
+        assert!(job("").is_none());
+    }
+
+    #[test]
+    fn parses_window_and_tty_sources() {
+        let ls = "1) \"Foo\" ASN:0x0-0x1:\n    pid = 418 token=[pid=9] type=\"UIElement\" flavor=3\n    pid = 700 !signalled type=\"Foreground\" flavor=3\n";
+        assert_eq!(foreground_pids(ls), HashSet::from([700]));
+        let wm = "0x03 0 812 host Judul 99\n0x04 -1 900 host x\nrusak\n";
+        assert_eq!(wmctrl_pids(wm), HashSet::from([812, 900]));
+        assert!(stat_has_tty("12 (a) b) S 1 12 12 34816 12 0"));
+        assert!(!stat_has_tty("12 (node) S 1 12 12 0 -1 0"));
+    }
+
+    #[test]
+    fn sampler_lists_this_process() {
+        let mut sampler = Sampler::new();
+        let snap = sampler.sample();
+        let me = snap
+            .procs
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .unwrap();
+        assert!(me.own_user && me.flags.protected && !me.flags.orphan);
+        assert!(me.mem > 0 && me.exe.is_some());
+        assert!(snap.mem_total > 0 && snap.mem_used <= snap.mem_total);
+    }
+
+    #[test]
+    fn kill_refuses_self() {
+        let out = kill_process(std::process::id());
+        assert!(matches!(out, KillOutcome::Refused(_)), "{out:?}");
+    }
+
+    #[test]
+    fn protected_targets_are_refused() {
+        // Hanya pemeriksaannya; tidak ada sinyal yang bisa terkirim dari sini.
+        assert!(refusal(0, "", None).is_some());
+        assert!(refusal(1, "", None).is_some());
+        #[cfg(unix)]
+        assert!(refusal(u32::MAX, "", None).is_some());
+        assert!(refusal(4242, "WindowServer", None).is_some());
+        assert!(refusal(4242, "x", Some("/usr/bin/gnome-shell".as_ref())).is_some());
+        assert!(refusal(4242, "node", None).is_none());
+    }
+
+    #[cfg(unix)]
+    mod kill {
+        use super::*;
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        fn sleeper() -> Child {
+            Command::new("sleep").arg("30").spawn().unwrap()
+        }
+
+        /// Proses yang sedang keluar sudah hilang dari daftar sesaat sebelum
+        /// bisa di-`wait`.
+        fn exits_soon(child: &mut Child) -> bool {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                child.try_wait().unwrap().is_some()
+            })
+        }
+
+        #[test]
+        fn kill_gone_pid_is_already_gone() {
+            let mut child = sleeper();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(kill_process(child.id()), KillOutcome::AlreadyGone);
+        }
+
+        #[test]
+        fn kill_unreaped_child_is_already_gone() {
+            let mut child = sleeper();
+            child.kill().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let out = kill_process(child.id());
+            child.wait().unwrap();
+            assert_eq!(out, KillOutcome::AlreadyGone);
+        }
+
+        #[test]
+        fn kill_spawned_child_stops() {
+            let mut child = sleeper();
+            let out = kill_process(child.id());
+            let exited = exits_soon(&mut child);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(out, KillOutcome::Stopped);
+            assert!(exited);
+        }
+
+        #[test]
+        fn kill_forces_child_that_ignores_term() {
+            let mut child = Command::new("sh")
+                .args(["-c", "trap '' TERM; echo siap; exec sleep 30"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let start = Instant::now();
+            let out = kill_process(child.id());
+            let exited = exits_soon(&mut child);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(out, KillOutcome::Killed);
+            assert!(exited);
+            assert!(start.elapsed() >= TERM_WAIT);
+        }
+
+        #[test]
+        fn reused_pid_is_not_the_same_process() {
+            let mut child = sleeper();
+            let real = lookup(child.id()).unwrap();
+            let stale = Target {
+                start_time: real.start_time - 100,
+                ..real.clone()
+            };
+            let (alive, reused) = (
+                is_running(child.id(), &real),
+                is_running(child.id(), &stale),
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(alive && !reused);
+        }
+    }
+}

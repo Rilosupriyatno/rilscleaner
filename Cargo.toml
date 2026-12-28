@@ -17,8 +17,24 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 dirs = "7.0.0"
 eframe = "0.29"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 trash = "5.4.2"
 walkdir = "3.1.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.10.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 opt-level = "z"
