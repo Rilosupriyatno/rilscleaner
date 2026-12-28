@@ -124,6 +124,8 @@ const SYSTEM_APP_DIRS: &[&str] = &[
     "/System",
     "/Applications",
     "/Library",
+    "/bin",
+    "/usr/bin",
     "/usr/libexec",
     "/usr/lib",
     "/usr/sbin",
@@ -205,6 +207,9 @@ fn path_key(path: &str) -> String {
 fn is_system_or_app(exe: &Path) -> bool {
     let exe = path_key(&exe.to_string_lossy());
     SYSTEM_APP_DIRS.iter().any(|d| is_inside(&exe, d))
+        || cfg!(target_os = "macos")
+            && dirs::home_dir()
+                .is_some_and(|h| is_inside(&exe, &h.join("Applications").to_string_lossy()))
 }
 
 /// `exe` sudah berupa `path_key`.
@@ -1057,9 +1062,36 @@ mod tests {
             assert!(f.orphan && !f.agent_leftover, "{exe}");
         }
         #[cfg(any(windows, target_os = "macos"))]
-        assert!(!is_system_or_app(Path::new("/usr/bin/true")));
-        #[cfg(any(windows, target_os = "macos"))]
         assert!(is_system_or_app(Path::new("/applications/x.app/x")));
+    }
+
+    #[test]
+    fn orphan_in_usr_bin_is_leftover_only_as_dev_server() {
+        for exe in ["/usr/bin/ssh-agent", "/bin/sleep"] {
+            let mut p = with_exe(exe);
+            p.name = "ssh-agent".into();
+            p.ports.clear();
+            let f = classify(&p, true);
+            assert!(f.orphan && !f.agent_leftover, "{exe}");
+        }
+        let mut p = with_exe("/usr/bin/python3");
+        p.name = "python3".into();
+        assert!(classify(&p, true).agent_leftover);
+        p.ports.clear();
+        assert!(!classify(&p, true).agent_leftover);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn orphan_in_user_applications_is_not_leftover() {
+        let exe = dirs::home_dir()
+            .unwrap()
+            .join("Applications/X.app/Contents/MacOS/X");
+        let mut p = with_exe(exe.to_str().unwrap());
+        p.name = "X".into();
+        p.ports.clear();
+        let f = classify(&p, true);
+        assert!(f.orphan && !f.agent_leftover);
     }
 
     #[test]
@@ -1069,7 +1101,7 @@ mod tests {
             std::env::temp_dir().join("t/a.out"),
             home.join("project/target/debug/app"),
             home.join("Library/x/app"),
-            "/usr/bin/python3".into(),
+            "/usr/local/bin/tool".into(),
             "/Systemx/a".into(),
         ] {
             let mut p = with_exe(exe.to_str().unwrap());
