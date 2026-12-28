@@ -118,17 +118,35 @@ pub fn path_size(p: &Path) -> u64 {
 /// Hapus permanen dengan hak admin; memunculkan dialog elevasi OS dan menunggu
 /// sampai selesai, jadi panggil dari thread latar.
 ///
-/// Path yang dilindungi dilewati, lalu dilaporkan sebagai error setelah sisanya
-/// dihapus.
+/// Path yang dilindungi dilewati dan sisanya tetap dihapus. Error memuat semua
+/// kegagalan sekaligus path yang ditolak, jadi sebagian path mungkin sudah hilang.
 pub fn remove_paths_elevated(paths: &[PathBuf]) -> anyhow::Result<()> {
+    elevate_with(paths, run_elevated)
+}
+
+fn elevate_with(
+    paths: &[PathBuf],
+    elevate: impl FnOnce(&[PathBuf]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let (allowed, refused) = split_protected(paths);
-    if !allowed.is_empty() {
-        run_elevated(&allowed)?;
+    let mut errors = Vec::new();
+    if !allowed.is_empty()
+        && let Err(e) = elevate(&allowed)
+    {
+        errors.push(format!("{e:#}"));
     }
     if !refused.is_empty() {
-        bail!("ditolak karena dilindungi: {}", refused.join("; "));
+        errors.push(format!("ditolak karena dilindungi: {}", refused.join("; ")));
     }
-    Ok(())
+    combine(errors)
+}
+
+fn combine(errors: Vec<String>) -> anyhow::Result<()> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!(errors.join("\n"))
+    }
 }
 
 fn split_protected(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
@@ -172,7 +190,7 @@ fn shell_command(paths: &[PathBuf]) -> anyhow::Result<String> {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn run_elevated(paths: &[PathBuf]) -> anyhow::Result<()> {
-    let mut command = Command::new("pkexec");
+    let mut command = Command::new("/usr/bin/pkexec");
     command.args(["/bin/rm", "-rf", "--"]).args(paths);
     run(command)
 }
@@ -182,24 +200,53 @@ fn run_elevated(paths: &[PathBuf]) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const LAUNCH: &str = "$ErrorActionPreference='Stop'; \
+    let powershell = powershell_path(std::env::var("SystemRoot").ok());
+    let launch = format!(
+        "$ErrorActionPreference='Stop'; \
         $s=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($env:RILSCLEANER_SCRIPT)); \
-        $p=Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
-        -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$s; exit $p.ExitCode";
+        $p=Start-Process {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+        -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$s; exit $p.ExitCode",
+        ps_quote(&powershell)
+    );
 
     let quoted = paths
         .iter()
         .map(|p| utf8(p).map(ps_quote))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for script in ps_scripts(&quoted) {
-        let mut command = Command::new("powershell.exe");
+    run_batches(&ps_scripts(&quoted), |script| {
+        let mut command = Command::new(&powershell);
         command
-            .args(["-NoProfile", "-NonInteractive", "-Command", LAUNCH])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &launch])
             .env("RILSCLEANER_SCRIPT", script)
             .creation_flags(CREATE_NO_WINDOW);
-        run(command)?;
-    }
-    Ok(())
+        run(command)
+    })
+}
+
+/// Jalankan semua batch walau ada yang gagal, lalu gabungkan kegagalannya.
+#[cfg(any(windows, test))]
+fn run_batches(
+    scripts: &[String],
+    mut run: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    combine(
+        scripts
+            .iter()
+            .filter_map(|script| run(script).err())
+            .map(|e| format!("{e:#}"))
+            .collect(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn powershell_path(system_root: Option<String>) -> String {
+    let root = system_root
+        .filter(|root| !root.is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    format!(
+        r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
+        root.trim_end_matches('\\')
+    )
 }
 
 /// Skrip penghapus; dipecah karena baris perintah Windows maksimal 32.767
@@ -278,9 +325,15 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
 
-    /// Path terlindung yang juga ditolak OS untuk user biasa.
+    /// Terlindung tetapi tidak ada, jadi tes tetap aman walau pengaman rusak.
     fn protected() -> PathBuf {
-        PathBuf::from(if cfg!(windows) { r"C:\Windows" } else { "/usr" })
+        let path = PathBuf::from(if cfg!(windows) {
+            r"C:\Windows\rilscleaner-tidak-ada"
+        } else {
+            "/usr/rilscleaner-tidak-ada"
+        });
+        assert!(path.symlink_metadata().is_err());
+        path
     }
 
     #[test]
@@ -423,14 +476,73 @@ mod tests {
         assert_eq!(path_size(&tmp.path().join("tidak-ada")), 0);
     }
 
-    // Semua path di sini ditolak, jadi dialog elevasi tidak pernah muncul.
     #[test]
     fn elevated_refuses_protected_without_prompting() {
-        let err = remove_paths_elevated(&[protected(), "relatif".into()]).unwrap_err();
+        let err = elevate_with(&[protected(), "relatif".into()], |paths| {
+            panic!("elevasi diminta untuk {paths:?}")
+        })
+        .unwrap_err();
         let text = err.to_string();
         assert!(text.contains(&protected().display().to_string()), "{text}");
         assert!(text.contains("relatif"), "{text}");
-        assert!(remove_paths_elevated(&[]).is_ok());
+        assert!(elevate_with(&[], |_| panic!("elevasi diminta")).is_ok());
+    }
+
+    #[test]
+    fn elevated_failure_still_reports_refused_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a");
+        let paths = [protected(), file.clone()];
+
+        let err = elevate_with(&paths, |allowed| {
+            assert_eq!(allowed, std::slice::from_ref(&file));
+            anyhow::bail!("dibatalkan")
+        })
+        .unwrap_err();
+
+        let text = err.to_string();
+        assert!(text.contains("dibatalkan"), "{text}");
+        assert!(text.contains(&protected().display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn failed_batch_does_not_skip_the_rest() {
+        let scripts = ["a", "b", "c"].map(String::from);
+        let mut ran = Vec::new();
+
+        let err = run_batches(&scripts, |script| {
+            ran.push(script.to_string());
+            if script == "b" {
+                Ok(())
+            } else {
+                anyhow::bail!("gagal-{script}")
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(ran, scripts);
+        let text = err.to_string();
+        assert!(
+            text.contains("gagal-a") && text.contains("gagal-c"),
+            "{text}"
+        );
+        assert!(run_batches(&scripts, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn powershell_is_launched_by_absolute_path() {
+        let tail = r"\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(
+            powershell_path(Some(r"D:\Win".into())),
+            format!(r"D:\Win{tail}")
+        );
+        assert_eq!(
+            powershell_path(Some(r"D:\Win\".into())),
+            format!(r"D:\Win{tail}")
+        );
+        for missing in [None, Some(String::new())] {
+            assert_eq!(powershell_path(missing), format!(r"C:\Windows{tail}"));
+        }
     }
 
     #[test]
