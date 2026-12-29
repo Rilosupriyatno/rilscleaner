@@ -5,6 +5,10 @@ set -e
 cd "$(dirname "$0")/.."
 cargo install --path . --locked --features nvidia --quiet --force
 BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/rilscleaner"
+[ -x "$BIN" ] || {
+  echo "Gagal: binary tidak ditemukan di $BIN. Cek pengaturan lokasi instalasi cargo (mis. install.root)." >&2
+  exit 1
+}
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 ICON_DIR="$DATA/icons/hicolor/256x256/apps"
 APP_DIR="$DATA/applications"

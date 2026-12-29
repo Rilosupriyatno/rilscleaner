@@ -38,9 +38,21 @@ perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.
 - **Hentikan Paksa** per proses atau sekaligus (maksimal 50). Proses diminta berhenti dulu, baru
   dimatikan paksa.
 
+## Tangkapan layar
+
+Diambil dari aplikasi yang berjalan di macOS, dengan folder rumah berisi data contoh.
+
+![Tab Monitor: grafik CPU, RAM, GPU dan daftar proses](docs/screenshots/monitor.png)
+
+![Tab Uninstaller: aplikasi contoh beserta sisa file yang akan ikut dihapus](docs/screenshots/uninstaller.png)
+
+![Tab File Besar: hasil scan file di atas 500 MB](docs/screenshots/file-besar.png)
+
 ## Pemasangan
 
 Butuh [Rust](https://rustup.rs). Jalankan dari folder proyek; jalankan lagi untuk memperbarui.
+Di Windows, **tutup RilsCleaner dulu sebelum memperbarui**, karena `.exe` yang sedang berjalan
+terkunci.
 
 | OS | Perintah | Hasil |
 |---|---|---|
