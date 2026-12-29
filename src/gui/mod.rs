@@ -532,13 +532,18 @@ fn add_fallback_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn run() -> eframe::Result<()> {
+/// `icon` adalah PNG untuk ikon jendela (dan Dock di macOS).
+pub fn run(icon: &[u8]) -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RilsCleaner")
+        .with_app_id("rilscleaner")
+        .with_inner_size([1200.0, 760.0])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, 560.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(icon) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RilsCleaner")
-            .with_app_id("rilscleaner")
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([MIN_WINDOW_WIDTH, 560.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

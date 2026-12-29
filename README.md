@@ -1,0 +1,83 @@
+<p align="center">
+  <img src="assets/icon-256.png" alt="RilsCleaner" width="128">
+</p>
+
+# RilsCleaner
+
+Pembersih desktop untuk macOS, Windows, dan Linux, ditulis dengan Rust. Dibuat terutama untuk
+membereskan yang ditinggalkan AI agent: proses yang lupa dimatikan (dev server, watcher, test
+runner), folder sementara, hasil build, dan file besar.
+
+## Fitur
+
+### Uninstaller
+
+- Daftar aplikasi terpasang beserta sisa-sisanya (cache, preferensi, log, data pendukung,
+  launch agent/service), dengan centang per item.
+- **Hapus Paksa**: hentikan prosesnya, hapus aplikasinya, lalu sisanya.
+- **Sisa Yatim**: sisa aplikasi yang sudah tidak terpasang. Ini hasil tebakan, jadi tidak
+  tercentang secara bawaan; periksa dulu sebelum menghapus.
+
+### File Besar
+
+| Mode | Isinya |
+|---|---|
+| File besar | File di atas ukuran tertentu (bawaan 500 MB) |
+| File Lama | File minimal 10 MB yang lama tidak dibuka atau diubah (bawaan 180 hari) |
+| Duplikat | File minimal 1 MB yang isinya sama persis; minimal satu salinan selalu disisakan |
+| Artefak Build | Hasil build, dependensi, dan cache yang bisa dibuat ulang |
+| Sisa Agent | Folder sementara yang ditinggalkan AI agent dan test |
+
+File yang sedang dibuka proses diberi label nama dan PID-nya. File terpilih juga bisa dikirim ke
+perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.
+
+### Monitor
+
+- Proses beserta RAM, CPU, GPU, port yang didengarkan, induk, dan perintahnya.
+- Filter **Sisa agent**, **Yatim**, **Auto-start**, **Latar belakang**, dan **Tidak dikenal**.
+- **Hentikan Paksa** per proses atau sekaligus (maksimal 50). Proses diminta berhenti dulu, baru
+  dimatikan paksa.
+
+## Pemasangan
+
+Butuh [Rust](https://rustup.rs). Jalankan dari folder proyek; jalankan lagi untuk memperbarui.
+
+| OS | Perintah | Hasil |
+|---|---|---|
+| macOS | `sh scripts/install-macos.sh` | `RilsCleaner.app` di `/Applications` (muncul di Launchpad) |
+| Linux | `sh scripts/install-linux.sh` | Binary di `~/.cargo/bin` dan entri di menu aplikasi |
+| Windows | `powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1` | Shortcut "RilsCleaner" di Start menu |
+
+Di macOS, `APP_DIR=~/Applications sh scripts/install-macos.sh` memasang di folder lain tanpa
+membuka aplikasinya. Untuk mencoba tanpa memasang: `cargo run --release`.
+
+Di Linux, GPU NVIDIA dibaca lewat NVML (fitur `nvidia`, sudah diaktifkan oleh skrip). Pustakanya
+dimuat saat aplikasi berjalan, jadi pemasangan tetap berhasil di komputer tanpa NVIDIA.
+
+## Pengaman
+
+- Penghapusan masuk **Trash / Recycle Bin**. Pengecualian: **Artefak Build** dan **Sisa Agent**
+  bawaannya hapus permanen (memindahkan ke Trash tidak membebaskan ruang). Pilihannya terlihat
+  di dialog konfirmasi dan bisa dimatikan.
+- Folder sistem, folder home, dan proses inti sistem tidak bisa dihapus atau dihentikan.
+  RilsCleaner juga tidak bisa mematikan dirinya sendiri.
+- Setiap penghapusan dan penghentian minta konfirmasi dengan ringkasan isinya.
+- Hak admin hanya diminta saat dibutuhkan, dan hanya setelah Anda menyetujuinya.
+
+## Batasan
+
+- Pengembangan dan pengujian dilakukan di macOS. Kode Linux dan Windows lolos pemeriksaan
+  kompilasi silang, tetapi **belum pernah dijalankan** di kedua OS itu.
+- GPU per proses tidak tersedia di macOS (hanya total). Di Linux hanya untuk NVIDIA.
+- Deteksi "sisa", "yatim", dan "sedang dipakai" bersifat perkiraan. Baca daftarnya sebelum
+  menyetujui.
+- Bukan antivirus, pembersih registry, atau "RAM booster".
+
+## Pengembangan
+
+```sh
+cargo test
+cargo clippy --all-targets
+cargo fmt --check
+python3 assets/make_icon.py   # membuat ulang ikon (butuh Pillow)
+```
