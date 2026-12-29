@@ -2,10 +2,13 @@
 //! konfirmasi → periksa ulang, hentikan proses, dan hapus di thread latar.
 
 use super::monitor::{RepaintOnDrop, Target, key, kill_all, result_toasts};
-use super::{Confirm, Toast, ToastKind};
+use super::{Confirm, Details, Toast, ToastKind};
+use crate::activity;
+use crate::privacy::{MACOS_PROTECTED, delete_warning, full_disk_access};
 use crate::procs::{KillOutcome, ProcInfo, Sampler, kill_process};
 use crate::remove::{
-    PERMISSION_DENIED, RemoveMode, RemoveReport, path_size, remove_paths, remove_paths_elevated,
+    PERMISSION_DENIED, RemoveMode, RemoveReport, elevated_reason, path_size, remove_paths,
+    remove_paths_elevated,
 };
 use crate::util::human_size;
 use eframe::egui;
@@ -18,7 +21,6 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ADMIN_CONSENT: &str = "Hapus permanen sebagai admin";
-const MAX_FAILURE_TOASTS: usize = 3;
 pub(super) const TRASH: &str = if cfg!(windows) {
     "Recycle Bin"
 } else {
@@ -98,6 +100,8 @@ type Next = Box<dyn FnOnce(bool, &AtomicBool) -> Step + Send>;
 pub(super) struct Ask {
     pub title: String,
     pub note: String,
+    /// Peringatan Full Disk Access, ditampilkan dengan tombol ke pengaturannya.
+    pub warning: Option<String>,
     pub lines: Vec<String>,
     /// Nilai awal pilihan "Hapus permanen"; `None` bila tidak ditawarkan.
     pub permanent: Option<bool>,
@@ -218,6 +222,7 @@ impl Flow {
         Some(Confirm {
             title: ask.title,
             note: ask.note,
+            warning: ask.warning,
             lines: ask.lines,
             permanent: ask.permanent,
             consent: ask.consent,
@@ -268,6 +273,17 @@ enum Method {
     Elevated,
 }
 
+impl Method {
+    /// Nama aksi di log.
+    fn action(self) -> &'static str {
+        match self {
+            Method::Trash => "trash",
+            Method::Permanent => "permanent",
+            Method::Elevated => "elevated",
+        }
+    }
+}
+
 pub(super) struct Outcome {
     method: Method,
     pub kills: Vec<(Target, KillOutcome)>,
@@ -306,7 +322,12 @@ impl Plan {
                 .filter(|path| !blocked.contains(path))
                 .cloned()
                 .collect();
-            report.refused.extend(rejected);
+            let rejected = RemoveReport {
+                refused: rejected,
+                ..Default::default()
+            };
+            activity::record_removal(method.action(), &rejected);
+            report.refused.extend(rejected.refused);
             if allowed.is_empty() {
                 continue;
             }
@@ -316,6 +337,7 @@ impl Plan {
             waiting = later;
             killed.extend(kill_all(now.into_iter().map(|k| k.target).collect(), &kill));
             let part = remove(&allowed);
+            activity::record_removal(method.action(), &part);
             report.removed.extend(part.removed);
             report.refused.extend(part.refused);
             report.failed.extend(part.failed);
@@ -345,48 +367,65 @@ impl Outcome {
 
     pub fn toasts(&self) -> Vec<Toast> {
         let mut toasts = result_toasts(&self.kills);
-        let report = &self.report;
-        let (count, size) = (report.removed.len(), human_size(report.freed_bytes));
-        let problems = report.failed.len() + report.refused.len();
-        if count > 0 {
-            let mut text = match self.method {
-                Method::Trash => format!(
-                    "{count} item ({size}) dipindahkan ke {TRASH}. Ruangnya kembali setelah {TRASH} dikosongkan."
-                ),
-                _ => format!("{count} item dihapus, {size} dibebaskan."),
-            };
-            if problems > 0 {
-                text += &format!(" Gagal: {problems}.");
-            }
-            toasts.push(Toast::new(ToastKind::Success, text));
-        }
-        let failures = report
-            .refused
-            .iter()
-            .map(|(path, why)| ("Tidak dihapus", path, why))
-            .chain(
-                report
-                    .failed
-                    .iter()
-                    .map(|(path, why)| ("Gagal menghapus", path, why)),
-            );
-        toasts.extend(failures.take(MAX_FAILURE_TOASTS).map(|(what, path, why)| {
-            Toast::new(
-                ToastKind::Error,
-                format!("{what} {}: {why}", path.display()),
-            )
-        }));
-        if problems > MAX_FAILURE_TOASTS {
-            toasts.push(Toast::new(
-                ToastKind::Error,
-                format!(
-                    "{} item lain juga tidak terhapus",
-                    problems - MAX_FAILURE_TOASTS
-                ),
-            ));
-        }
+        toasts.extend(summary_toast(self.method, &self.report, is_missing));
         toasts
     }
+}
+
+/// Satu ringkasan: yang terhapus, yang gagal, dan yang memang sudah tidak ada
+/// dihitung terpisah, masing-masing di barisnya sendiri. Alasan per item ada di
+/// rinciannya.
+fn summary_toast(
+    method: Method,
+    report: &RemoveReport,
+    missing: impl Fn(&Path) -> bool,
+) -> Option<Toast> {
+    let (gone, failed): (Vec<_>, Vec<_>) = report
+        .failed
+        .iter()
+        .chain(&report.refused)
+        .partition(|(path, _)| missing(path));
+    let mut text = Vec::new();
+    if !report.removed.is_empty() {
+        let (count, size) = (report.removed.len(), human_size(report.freed_bytes));
+        text.push(match method {
+            Method::Trash => format!(
+                "Terhapus {count} ({size}), dipindahkan ke {TRASH}. Ruangnya kembali setelah \
+                 {TRASH} dikosongkan."
+            ),
+            _ => format!("Terhapus {count} ({size})"),
+        });
+    }
+    if !failed.is_empty() {
+        text.push(format!("Gagal {}", failed.len()));
+    }
+    if !gone.is_empty() {
+        text.push(format!("Sudah tidak ada {}", gone.len()));
+    }
+    let kind = match (failed.is_empty(), report.removed.is_empty()) {
+        (false, _) => ToastKind::Error,
+        (true, false) => ToastKind::Success,
+        (true, true) => ToastKind::Info,
+    };
+    let mut lines = Vec::new();
+    for (path, why) in &failed {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        lines.push(format!("Gagal: {}  ·  {why}", name.to_string_lossy()));
+        lines.push(format!("      {}", path.display()));
+    }
+    lines.extend(
+        gone.iter()
+            .map(|(path, _)| format!("Sudah tidak ada: {}", path.display())),
+    );
+    let details = (!lines.is_empty()).then(|| Details {
+        title: format!("{} gagal, {} sudah tidak ada", failed.len(), gone.len()),
+        lines,
+        blocked: failed.iter().any(|(_, why)| why == MACOS_PROTECTED),
+    });
+    (!text.is_empty()).then(|| Toast {
+        details,
+        ..Toast::new(kind, text.join("\n"))
+    })
 }
 
 fn is_missing(path: &Path) -> bool {
@@ -418,6 +457,7 @@ fn elevation_offer(report: &RemoveReport, guard: Guard) -> Option<Ask> {
              Sistem akan meminta kata sandi atau persetujuan.",
             human_size(total)
         ),
+        warning: None,
         lines: left
             .iter()
             .map(|(path, why)| {
@@ -449,7 +489,8 @@ fn remove_elevated(paths: &[PathBuf]) -> RemoveReport {
             report.freed_bytes += size;
             report.removed.push(path.clone());
         } else {
-            report.failed.push((path.clone(), reason.clone()));
+            let reason = elevated_reason(path, &reason);
+            report.failed.push((path.clone(), reason));
         }
     }
     report
@@ -482,6 +523,8 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
         note += "\n";
         note += &d.note;
     }
+    let paths = items.iter().map(|(path, _)| path.as_path());
+    let warning = delete_warning(paths, full_disk_access());
     let mut lines: Vec<String> = d
         .kills
         .iter()
@@ -511,6 +554,7 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
     Ask {
         title: d.title,
         note,
+        warning,
         lines,
         permanent: Some(d.permanent),
         consent: None,
@@ -677,7 +721,74 @@ mod tests {
         assert_eq!(outcome.report.refused, [(keep, "berubah".to_string())]);
         assert_eq!(outcome.gone(), HashSet::from([gone]));
         let texts: Vec<_> = outcome.toasts().into_iter().map(|t| t.text).collect();
-        assert_eq!(texts[1], "1 item dihapus, 3 B dibebaskan. Gagal: 1.");
+        assert_eq!(texts[1], "Terhapus 1 (3 B)\nGagal 1");
+    }
+
+    #[test]
+    fn summary_separates_removed_failed_and_missing() {
+        let mut report = RemoveReport {
+            removed: vec!["/x/App.app".into()],
+            freed_bytes: 2048,
+            ..Default::default()
+        };
+        let summary = |report: &RemoveReport| {
+            let missing = |p: &Path| p.starts_with("/hilang");
+            summary_toast(Method::Permanent, report, missing).unwrap()
+        };
+        let toast = summary(&report);
+        assert_eq!(toast.text, "Terhapus 1 (2.0 KB)");
+        assert!(toast.kind == ToastKind::Success && toast.details.is_none());
+
+        let push = |list: &mut Vec<_>, path: &str, why: &str| {
+            list.push((PathBuf::from(path), why.to_string()));
+        };
+        push(&mut report.failed, "/hilang/a", "tidak ditemukan");
+        push(&mut report.failed, "/x/data", MACOS_PROTECTED);
+        push(&mut report.refused, "/x/sistem", "folder sistem");
+        let toast = summary(&report);
+        assert_eq!(
+            toast.text,
+            "Terhapus 1 (2.0 KB)\nGagal 2\nSudah tidak ada 1"
+        );
+        assert_eq!(toast.kind, ToastKind::Error);
+        let details = toast.details.unwrap();
+        assert!(details.blocked);
+        assert_eq!(
+            details.lines,
+            [
+                format!("Gagal: data  ·  {MACOS_PROTECTED}"),
+                "      /x/data".into(),
+                "Gagal: sistem  ·  folder sistem".into(),
+                "      /x/sistem".into(),
+                "Sudah tidak ada: /hilang/a".into(),
+            ]
+        );
+
+        report.removed.clear();
+        report.refused.clear();
+        report.failed.truncate(1);
+        let toast = summary(&report);
+        assert_eq!(toast.text, "Sudah tidak ada 1");
+        assert_eq!(toast.kind, ToastKind::Info);
+        let trash = RemoveReport {
+            removed: vec!["/x".into()],
+            ..Default::default()
+        };
+        let toast = summary_toast(Method::Trash, &trash, |_| false).unwrap();
+        assert!(toast.text.contains(TRASH));
+        assert!(summary_toast(Method::Trash, &RemoveReport::default(), |_| true).is_none());
+    }
+
+    #[test]
+    fn protected_by_macos_is_never_offered_to_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, "x").unwrap();
+        let report = RemoveReport {
+            failed: vec![(path, MACOS_PROTECTED.into())],
+            ..Default::default()
+        };
+        assert!(elevation_offer(&report, accept()).is_none());
     }
 
     #[test]
@@ -824,6 +935,7 @@ mod tests {
                 lines: Vec::new(),
                 permanent: None,
                 consent: None,
+                warning: None,
                 ok_label: "Ya".into(),
                 busy: Busy::new("x"),
                 next: Box::new(move |_, _| Step::End(ToastKind::Info, text.into())),

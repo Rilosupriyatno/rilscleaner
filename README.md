@@ -20,7 +20,8 @@ runner), folder sementara, hasil build, dan file besar.
 
 - Daftar aplikasi terpasang beserta sisa-sisanya (cache, preferensi, log, data pendukung,
   launch agent/service), dengan centang per item.
-- **Hapus Paksa**: hentikan prosesnya, hapus aplikasinya, lalu sisanya.
+- **Hapus Paksa**: hentikan prosesnya (termasuk pembantu dan ekstensinya), hapus aplikasinya,
+  lalu sisanya.
 - **Sisa Yatim**: sisa aplikasi yang sudah tidak terpasang. Ini hasil tebakan, jadi tidak
   tercentang secara bawaan; periksa dulu sebelum menghapus.
 
@@ -81,6 +82,16 @@ dimuat saat aplikasi berjalan, jadi pemasangan tetap berhasil di komputer tanpa 
   RilsCleaner juga tidak bisa mematikan dirinya sendiri.
 - Setiap penghapusan dan penghentian minta konfirmasi dengan ringkasan isinya.
 - Hak admin hanya diminta saat dibutuhkan, dan hanya setelah Anda menyetujuinya.
+- Setiap penghapusan dan penghentian dicatat; buka lewat tombol **Buka log**. Letaknya
+  `~/Library/Logs/RilsCleaner/activity.log` (macOS), `%LOCALAPPDATA%\RilsCleaner\activity.log`
+  (Windows), atau `~/.local/state/rilscleaner/activity.log` (Linux).
+
+## Full Disk Access (macOS)
+
+macOS melindungi data aplikasi lain di `~/Library/Containers` dan `~/Library/Group Containers`;
+kata sandi admin tidak membantu. Agar sisa itu ikut terhapus, aktifkan RilsCleaner di **Pengaturan
+Sistem → Privasi & Keamanan → Full Disk Access**, lalu buka ulang RilsCleaner. Setelah memasang
+ulang atau memperbarui RilsCleaner, izin ini mungkin perlu diberikan lagi.
 
 ## Batasan
 

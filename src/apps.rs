@@ -811,6 +811,7 @@ pub fn leftover_roots() -> Vec<PathBuf> {
                     "Saved Application State",
                     "Containers",
                     "Group Containers",
+                    "Application Scripts",
                     "HTTPStorages",
                     "WebKit",
                     "LaunchAgents",
@@ -1206,6 +1207,39 @@ pub fn app_processes(app: &InstalledApp, procs: &[ProcInfo]) -> Vec<u32> {
         .collect()
 }
 
+/// PID proses pembantu atau ekstensi `app` yang berjalan di luar lokasinya:
+/// nama proses, nama program, atau bundle yang memuatnya adalah id aplikasi atau
+/// turunannya (`TEAMID.com.foo.Bar.Helper`). Yang lebih tepat milik aplikasi
+/// lain di `apps` tidak termasuk.
+pub fn helper_processes(app: &InstalledApp, apps: &[InstalledApp], procs: &[ProcInfo]) -> Vec<u32> {
+    // Id pendek seperti "node" juga nama program biasa.
+    let specific = |id: &String| id.split('.').count() >= 3 && !is_system_entry(id);
+    if !app.id.as_ref().is_some_and(specific) {
+        return Vec::new();
+    }
+    let is_own =
+        |name: &str| matches_id(app, name) && !is_claimed_by_other(app, apps, Path::new(name));
+    procs
+        .iter()
+        .filter(|p| {
+            let exe = p.exe.as_deref();
+            let bundles = exe
+                .into_iter()
+                .flat_map(Path::components)
+                .filter_map(|c| c.as_os_str().to_str())
+                .filter_map(|name| {
+                    [".app", ".appex", ".xpc"]
+                        .iter()
+                        .find_map(|suffix| name.strip_suffix(suffix))
+                });
+            let program = exe.and_then(Path::file_name).and_then(|n| n.to_str());
+            (is_own(&p.name) || program.into_iter().chain(bundles).any(is_own))
+                && !exe.is_some_and(|exe| is_claimed_by_other(app, apps, exe))
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
 /// Entri milik sistem operasi, folder vendor bersama, atau pustaka bersama.
 pub fn is_system_entry(name: &str) -> bool {
     let lower = strip_group(name).to_lowercase();
@@ -1564,13 +1598,15 @@ fn contains(dir: &Path, path: &Path) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+const SANDBOX_ROOTS: [&str; 3] = ["Containers", "Group Containers", "Application Scripts"];
+
 /// Isi container hanya folder `Data` milik aplikasinya, dan membacanya membuat
 /// macOS meminta izin mengakses data aplikasi lain.
 fn is_sandbox_root(root: &Path) -> bool {
     cfg!(target_os = "macos")
         && root
             .file_name()
-            .is_some_and(|n| n == "Containers" || n == "Group Containers")
+            .is_some_and(|n| SANDBOX_ROOTS.iter().any(|root| n == *root))
 }
 
 fn is_real_dir(p: &Path) -> bool {
@@ -1656,6 +1692,60 @@ mod tests {
     fn orphans(apps: &[InstalledApp], dir: &tempfile::TempDir) -> Vec<String> {
         let found = find_orphan_leftovers(apps, &roots(dir));
         relative(dir, &found.into_iter().map(|o| o.path).collect::<Vec<_>>())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_scripts_match_like_containers() {
+        let library = root_with(&[
+            "Application Scripts/com.foo.Bar/",
+            "Application Scripts/com.foo.Bar.Extension/",
+            "Application Scripts/AB12CD34EF.com.foo.Bar/",
+            "Application Scripts/com.foo.Barista/",
+            // Isi folder aplikasi lain tidak ditelusuri.
+            "Application Scripts/com.lain.App/com.foo.Bar/",
+        ]);
+        let root = library.path().join("Application Scripts");
+        assert_eq!(
+            relative(&library, &find_leftovers(&bar(), &[root])),
+            [
+                "Application Scripts/AB12CD34EF.com.foo.Bar",
+                "Application Scripts/com.foo.Bar",
+                "Application Scripts/com.foo.Bar.Extension",
+            ]
+        );
+        let scripts = Path::new("Library/Application Scripts");
+        assert!(leftover_roots().iter().any(|r| r.ends_with(scripts)));
+    }
+
+    #[test]
+    fn helpers_are_matched_by_app_id_only() {
+        let proc = |pid, name: &str, exe: &str| ProcInfo {
+            pid,
+            name: name.into(),
+            exe: Some(abs(exe)),
+            ..Default::default()
+        };
+        let procs = [
+            proc(1, "AB12CD34EF.com.foo.Bar.Helper", "/x/helper"),
+            proc(2, "terpotong", "/x/AB12CD34EF.com.foo.Bar.Helper"),
+            proc(3, "Ext", "/x/com.foo.Bar.Ext.appex/Contents/MacOS/Ext"),
+            proc(4, "Barista", "/x/com.foo.Barista"),
+            // Nama aplikasi saja bukan bukti.
+            proc(5, "Bar", "/x/Bar"),
+            // Argumen atau folder biasa juga bukan.
+            proc(6, "sh", "/x/com.foo.Bar/sh"),
+            proc(7, "com.foo.Bar.canary", "/x/canary"),
+            proc(8, "com.foo.Bar.Helper", "/Applications/Lain.app/h"),
+        ];
+        let mut other = app("Lain", Some("com.lain.App"));
+        other.location = abs("/Applications/Lain.app");
+        let canary = app("Bar Canary", Some("com.foo.Bar.canary"));
+        let apps = [bar(), canary, other];
+        assert_eq!(helper_processes(&bar(), &apps, &procs), [1, 2, 3]);
+        let short = app("node", Some("node"));
+        let node = [proc(9, "node", "/x/node")];
+        assert!(helper_processes(&short, &apps, &node).is_empty());
     }
 
     #[test]

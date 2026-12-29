@@ -110,6 +110,8 @@ pub struct Confirm {
     pub title: String,
     /// Penjelasan akibat aksi, di atas daftar.
     pub note: String,
+    /// Peringatan Full Disk Access, dengan tombol untuk membuka pengaturannya.
+    pub warning: Option<String>,
     /// Yang akan dihentikan atau dihapus, satu per baris.
     pub lines: Vec<String>,
     /// Nilai awal pilihan "Hapus permanen"; `None` bila tidak ditampilkan.
@@ -166,6 +168,11 @@ impl OpenConfirm {
             ui.add_space(2.0);
             ui.label(egui::RichText::new(&c.note).color(DIM));
         }
+        if let Some(warning) = &c.warning {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(warning).color(AMBER));
+            settings_button(ui);
+        }
         ui.add_space(8.0);
         egui::Frame::none()
             .fill(BACKGROUND)
@@ -175,7 +182,10 @@ impl OpenConfirm {
                 // Hanya baris yang terlihat yang digambar; daftarnya bisa ribuan.
                 let row = ui.text_style_height(&egui::TextStyle::Body);
                 egui::ScrollArea::vertical()
-                    .max_height((screen_height - 320.0).clamp(80.0, 280.0))
+                    .max_height(
+                        (screen_height - if c.warning.is_some() { 440.0 } else { 320.0 })
+                            .clamp(80.0, 280.0),
+                    )
                     .auto_shrink([false, true])
                     .show_rows(ui, row, c.lines.len(), |ui, range| {
                         for line in &c.lines[range] {
@@ -235,16 +245,69 @@ pub(crate) enum ToastKind {
 pub(crate) struct Toast {
     pub kind: ToastKind,
     pub text: String,
+    /// Dibuka dengan tombol "Lihat rincian".
+    pub details: Option<Details>,
+}
+
+/// Daftar hasil per item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Details {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// Ada yang ditolak perlindungan macOS, jadi tawarkan pengaturannya.
+    pub blocked: bool,
+}
+
+fn settings_button(ui: &mut egui::Ui) {
+    if ui.button("Buka Pengaturan Full Disk Access").clicked() {
+        crate::privacy::open_settings();
+    }
+}
+
+impl Details {
+    /// `true` bila ditutup.
+    fn show(&self, ctx: &egui::Context) -> bool {
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let height = (ctx.screen_rect().height() - 320.0).clamp(80.0, 360.0);
+        modal(ctx, "details", 560.0, |ui| {
+            ui.label(egui::RichText::new(&self.title).size(19.0).strong());
+            if self.blocked {
+                let help = "macOS melindungi data aplikasi lain; kata sandi admin tidak membantu. \
+                            Aktifkan RilsCleaner di Full Disk Access, buka ulang RilsCleaner, \
+                            lalu hapus sisanya lewat Uninstaller → Sisa Yatim.";
+                ui.label(egui::RichText::new(help).color(AMBER));
+                settings_button(ui);
+            }
+            ui.add_space(8.0);
+            let row = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show_rows(ui, row, self.lines.len(), |ui, range| {
+                    for line in &self.lines[range] {
+                        ui.add(egui::Label::new(line).truncate());
+                    }
+                });
+            ui.add_space(12.0);
+            ui.button("Tutup").clicked()
+        }) || escape
+    }
 }
 
 impl Toast {
     pub fn new(kind: ToastKind, text: impl Into<String>) -> Self {
         let text = text.into();
-        Toast { kind, text }
+        Toast {
+            kind,
+            text,
+            details: None,
+        }
     }
 
     fn lifetime(&self) -> Duration {
         Duration::from_secs(match self.kind {
+            // Cukup lama untuk membuka rinciannya.
+            _ if self.details.is_some() => 60,
             ToastKind::Error => 10,
             _ => 5,
         })
@@ -260,19 +323,25 @@ impl Toasts {
         self.0.extend(toasts.into_iter().map(|t| (t, now)));
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
+    /// Memberi rincian yang diminta user.
+    fn show(&mut self, ctx: &egui::Context) -> Option<Details> {
         self.0.retain(|(t, born)| born.elapsed() < t.lifetime());
         if self.0.is_empty() {
-            return;
+            return None;
         }
-        let mut closed = None;
+        let (mut closed, mut opened) = (None, None);
         egui::Area::new("toasts".into())
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
             .show(ctx, |ui| {
                 for (i, (toast, _)) in self.0.iter().enumerate() {
-                    if toast_card(ui, toast) {
-                        closed = Some(i);
+                    match toast_card(ui, toast) {
+                        Some(ToastClick::Close) => closed = Some(i),
+                        Some(ToastClick::Details) => {
+                            closed = Some(i);
+                            opened = toast.details.clone();
+                        }
+                        None => {}
                     }
                 }
             });
@@ -280,11 +349,16 @@ impl Toasts {
             self.0.remove(i);
         }
         ctx.request_repaint_after(Duration::from_millis(250));
+        opened
     }
 }
 
-/// `true` bila diklik untuk ditutup.
-fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> bool {
+enum ToastClick {
+    Close,
+    Details,
+}
+
+fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> Option<ToastClick> {
     let color = match toast.kind {
         ToastKind::Success => TEAL,
         ToastKind::Info => DIM,
@@ -302,11 +376,27 @@ fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> bool {
                 ui.painter().circle_filled(dot.center(), 4.0, color);
                 ui.add(egui::Label::new(&toast.text).wrap().selectable(false));
             });
+            toast.details.as_ref()?;
+            ui.horizontal(|ui| {
+                let details = ui.button("Lihat rincian").clicked();
+                let close = ui.button("Tutup").clicked();
+                match (details, close) {
+                    (true, _) => Some(ToastClick::Details),
+                    (_, true) => Some(ToastClick::Close),
+                    _ => None,
+                }
+            })
+            .inner
         });
+    if toast.details.is_some() {
+        // Klik di seluruh kartu akan menutupi tombolnya.
+        return card.inner;
+    }
     card.response
         .interact(egui::Sense::click())
         .on_hover_text("Klik untuk menutup")
         .clicked()
+        .then_some(ToastClick::Close)
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -322,6 +412,7 @@ struct App {
     files: files::Files,
     monitor: monitor::Monitor,
     confirm: Option<OpenConfirm>,
+    details: Option<Details>,
     toasts: Toasts,
 }
 
@@ -333,6 +424,7 @@ impl App {
             files: files::Files::new(ctx),
             monitor: monitor::Monitor::new(ctx),
             confirm: None,
+            details: None,
             toasts: Toasts::default(),
         }
     }
@@ -355,6 +447,16 @@ impl App {
                 self.tab = tab;
             }
         }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let button = ui.button("Buka log");
+            let button = button.on_hover_text("Catatan semua penghapusan dan penghentian proses");
+            if button.clicked()
+                && let Err(e) = crate::activity::open_log()
+            {
+                let text = format!("Log tidak bisa dibuka: {e}");
+                self.toasts.extend(vec![Toast::new(ToastKind::Error, text)]);
+            }
+        });
     }
 }
 
@@ -415,7 +517,7 @@ impl eframe::App for App {
         self.toasts.extend(self.uninstaller.poll());
         self.toasts.extend(self.files.poll());
 
-        let modal = self.confirm.is_some() || self.files.dialog_open();
+        let modal = self.confirm.is_some() || self.details.is_some() || self.files.dialog_open();
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_WIDTH)
             .resizable(false)
@@ -456,8 +558,13 @@ impl eframe::App for App {
         }
         if self.confirm.is_none() {
             self.files.show_dialog(ctx);
+            if !self.files.dialog_open() && self.details.as_ref().is_some_and(|d| d.show(ctx)) {
+                self.details = None;
+            }
         }
-        self.toasts.show(ctx);
+        if let Some(details) = self.toasts.show(ctx) {
+            self.details = Some(details);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -568,6 +675,7 @@ mod tests {
         OpenConfirm::new(Confirm {
             title: "Hentikan?".into(),
             note: String::new(),
+            warning: None,
             lines: vec!["node".into()],
             permanent: Some(false),
             consent: None,
@@ -614,6 +722,50 @@ mod tests {
             _ => None,
         });
         found.unwrap_or_else(|| panic!("{text} tidak digambar"))
+    }
+
+    #[test]
+    fn toast_button_opens_the_details() {
+        let ctx = egui::Context::default();
+        let details = Details {
+            title: "1 gagal, 0 sudah tidak ada".into(),
+            lines: vec!["Gagal: a  ·  alasan".into()],
+            blocked: true,
+        };
+        let mut toasts = Toasts::default();
+        toasts.extend(vec![Toast {
+            details: Some(details.clone()),
+            ..Toast::new(ToastKind::Error, "Gagal 1")
+        }]);
+        let mut opened = None;
+        let mut run = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| opened = opened.take().or(toasts.show(ctx)))
+        };
+        run(Vec::new());
+        let pos = position_of(&run(Vec::new()).shapes, "Lihat rincian");
+        run(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            run(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(opened, Some(details.clone()));
+        assert!(toasts.0.is_empty());
+        let mut output = Default::default();
+        for _ in 0..2 {
+            output = ctx.run(Default::default(), |ctx| {
+                assert!(!details.show(ctx));
+            });
+        }
+        position_of(&output.shapes, "Gagal: a  ·  alasan");
+        position_of(&output.shapes, "Buka Pengaturan Full Disk Access");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod apps;
 pub mod artifacts;
 pub mod dupes;
@@ -6,6 +7,7 @@ pub mod gpu;
 pub mod gui;
 pub mod identify;
 pub mod ports;
+pub mod privacy;
 pub mod procs;
 pub mod remove;
 pub mod safety;

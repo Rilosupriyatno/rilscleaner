@@ -11,7 +11,8 @@ use super::{
 };
 use crate::apps::{
     InstalledApp, OrphanLeftover, app_processes, find_leftovers, find_orphan_leftovers,
-    is_claimed_by_other, leftover_roots, list_apps, removable_paths, run_uninstaller,
+    helper_processes, is_claimed_by_other, leftover_roots, list_apps, removable_paths,
+    run_uninstaller,
 };
 use crate::procs::ProcInfo;
 use crate::remove::{path_size, size_and_newest_change};
@@ -163,6 +164,7 @@ fn begin(app: InstalledApp, apps: Arc<Vec<InstalledApp>>, leftovers: Vec<PathBuf
     Step::Ask(Ask {
         title: format!("Jalankan uninstaller {}?", app.name),
         note,
+        warning: None,
         lines: vec![command],
         permanent: None,
         consent: None,
@@ -173,7 +175,9 @@ fn begin(app: InstalledApp, apps: Arc<Vec<InstalledApp>>, leftovers: Vec<PathBuf
         },
         next: Box::new(move |_, stop_waiting| {
             // Sebagian uninstaller sudah "selesai" padahal jendelanya masih ada.
-            let note = match run_uninstaller(&app, stop_waiting) {
+            let result = run_uninstaller(&app, stop_waiting);
+            crate::activity::record_uninstaller(&app.name, &result);
+            let note = match result {
                 Ok(false) => "Lanjutkan hanya bila jendela uninstaller sudah selesai.".into(),
                 Ok(true) => "Uninstaller selesai. Mulai ulang Windows untuk menuntaskannya.".into(),
                 Err(e) => format!(
@@ -202,7 +206,7 @@ fn ask_remaining(
         return Step::End(ToastKind::Info, text.trim_end().into());
     }
     let procs = processes();
-    let (kills, untouched) = stop_targets(app, claimed, &procs, &paths);
+    let (kills, untouched) = stop_targets(app, apps, claimed, &procs, &paths);
     let notes = [Some(note.to_string()), place];
     let notes: Vec<String> = notes
         .into_iter()
@@ -225,10 +229,12 @@ fn ask_remaining(
 }
 
 /// Proses `app` yang dihentikan sebelum `paths` dihapus, dan keterangan untuk
-/// yang dibiarkan. Bila lokasinya ditolak saat diperiksa ulang, aplikasinya
-/// tetap berjalan.
+/// yang dibiarkan. Pembantu dan ekstensinya di luar lokasi aplikasi ikut
+/// dihentikan bersama sisa filenya. Bila lokasinya ditolak saat diperiksa
+/// ulang, aplikasinya tetap berjalan.
 fn stop_targets(
     app: &InstalledApp,
+    apps: &[InstalledApp],
     claimed: bool,
     procs: &[ProcInfo],
     paths: &[PathBuf],
@@ -239,7 +245,14 @@ fn stop_targets(
         .cloned()
         .collect();
     let (mut kills, mut untouched) = (Vec::new(), Vec::new());
-    for p in own_processes(app, claimed, procs) {
+    let own = own_processes(app, claimed, procs);
+    let mut helpers: HashSet<u32> = helper_processes(app, apps, procs).into_iter().collect();
+    own.iter().for_each(|p| {
+        helpers.remove(&p.pid);
+    });
+    let helpers = procs.iter().filter(|p| helpers.contains(&p.pid));
+    let with_location = own.into_iter().map(|p| (p, &location[..]));
+    for (p, paths) in with_location.chain(helpers.map(|p| (p, paths))) {
         if p.flags.protected {
             untouched.push(format!(
                 "Tetap berjalan (dilindungi): {} (PID {})",
@@ -251,7 +264,7 @@ fn stop_targets(
                     key: key(p),
                     name: p.name.clone(),
                 },
-                paths: location.clone(),
+                paths: paths.to_vec(),
             });
         }
     }
@@ -1092,9 +1105,36 @@ mod tests {
         }];
         let paths = deletable(app, &apps, std::slice::from_ref(&own));
         assert!(paths.contains(&own));
-        let (kills, _) = stop_targets(app, false, &procs, &paths);
+        let (kills, _) = stop_targets(app, &apps, false, &procs, &paths);
         // `Plan` melewati proses yang semua path-nya ditolak pemeriksaan ulang.
         assert_eq!(kills[0].paths, std::slice::from_ref(&app.location));
+    }
+
+    #[test]
+    fn helpers_outside_the_app_are_stopped_unless_protected() {
+        let (_dir, apps, [own, _]) = fixture();
+        let app = &apps[0];
+        let helper = |pid, protected| {
+            let mut p = ProcInfo {
+                pid,
+                name: "AB12CD34EF.com.contoh.foozle.Helper".into(),
+                exe: Some(PathBuf::from("/x/Helper")),
+                ..Default::default()
+            };
+            p.flags.protected = protected;
+            p
+        };
+        let inside = ProcInfo {
+            exe: Some(app.location.join("com.contoh.foozle.Helper")),
+            ..helper(3, false)
+        };
+        let procs = [helper(1, false), helper(2, true), inside];
+        let paths = deletable(app, &apps, std::slice::from_ref(&own));
+        let (kills, untouched) = stop_targets(app, &apps, false, &procs, &paths);
+        let stopped: Vec<_> = kills.iter().map(|k| k.target.key.0).collect();
+        assert_eq!(stopped, [3, 1]);
+        assert_eq!(kills[1].paths, paths);
+        assert!(untouched.len() == 1 && untouched[0].contains("PID 2"));
     }
 
     /// Pencopotan sungguhan atas aplikasi buatan di folder sementara: proses,

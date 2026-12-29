@@ -371,6 +371,11 @@ pub(super) fn kill_all(
         catch_unwind(AssertUnwindSafe(|| kill(t.key.0, t.key.1)))
             .unwrap_or_else(|_| KillOutcome::Failed("kesalahan internal".into()))
     };
+    let kill = |t: &Target| {
+        let outcome = kill(t);
+        crate::activity::record_kill(t.key.0, &t.name, &outcome);
+        outcome
+    };
     let workers = targets.len().min(KILL_WORKERS);
     let queue = Mutex::new(targets.into_iter());
     let next = || queue.lock().ok()?.next();
@@ -609,6 +614,7 @@ impl Monitor {
                 "Pekerjaan yang belum disimpan bisa hilang. RAM yang dipakai: {}.",
                 human_size(total)
             ),
+            warning: None,
             lines: procs.iter().map(|p| describe(p)).collect(),
             permanent: None,
             consent: None,

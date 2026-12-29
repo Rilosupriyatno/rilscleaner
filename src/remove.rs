@@ -8,6 +8,9 @@ use std::time::SystemTime;
 
 use anyhow::{Context, bail};
 
+use crate::privacy::{
+    FullDiskAccess, MACOS_PROTECTED, full_disk_access, is_blocked, is_privacy_protected,
+};
 use crate::safety::is_protected_path;
 
 /// Alasan di `RemoveReport::failed` bila penghapusan butuh hak admin;
@@ -34,10 +37,10 @@ pub fn remove_paths(paths: &[PathBuf], mode: RemoveMode) -> RemoveReport {
         RemoveMode::Trash => remove_with(
             paths,
             |_| None,
-            |p| trash::delete(p).map_err(|e| trash_reason(&e)),
+            |p| trash::delete(p).map_err(|e| trash_reason(p, &e, full_disk_access)),
         ),
         RemoveMode::Permanent => remove_with(paths, mount_reason, |p| {
-            remove_permanently(p).map_err(|e| io_reason(&e))
+            remove_permanently(p).map_err(|e| io_reason(p, &e))
         }),
     }
 }
@@ -58,7 +61,7 @@ fn remove_with(
             }
         };
         if let Err(e) = target.symlink_metadata() {
-            report.failed.push((path.clone(), io_reason(&e)));
+            report.failed.push((path.clone(), io_reason(&target, &e)));
             continue;
         }
         if let Some(reason) = refuse(&target) {
@@ -189,12 +192,45 @@ fn is_volume(link_target: &Path) -> bool {
 /// [`PERMISSION_DENIED`] hanya bila OS memang menolak karena hak akses file.
 /// Kegagalan lain, termasuk Finder yang tidak boleh dikendalikan (-1743) atau
 /// dibatalkan user (-128), tidak akan tertolong oleh hak admin.
-fn trash_reason(e: &trash::Error) -> String {
-    if is_access_denied(e) {
+///
+/// Finder memakai kode yang sama untuk penolakan perlindungan data macOS; tanpa
+/// Full Disk Access, itulah sebabnya di folder data aplikasi.
+fn trash_reason(p: &Path, e: &trash::Error, access: impl Fn() -> FullDiskAccess) -> String {
+    let denied = is_access_denied(e);
+    let text = e.to_string();
+    if is_privacy_protected(p)
+        && (text.contains(NOT_PERMITTED) || (denied && access() == FullDiskAccess::Denied))
+    {
+        MACOS_PROTECTED.to_string()
+    } else if denied {
         PERMISSION_DENIED.to_string()
     } else {
-        e.to_string()
+        text
     }
+}
+
+/// Pesan EPERM dari alat baris perintah.
+const NOT_PERMITTED: &str = "Operation not permitted";
+
+/// Alasan `p` masih ada setelah [`remove_paths_elevated`] gagal dengan `error`,
+/// yang memuat pesan `rm` untuk semua path sekaligus.
+pub(crate) fn elevated_reason(p: &Path, error: &str) -> String {
+    let path = p.to_string_lossy();
+    // osascript memisahkan baris dengan CR.
+    let own: Vec<&str> = error
+        .split(['\r', '\n'])
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("rm: ")?;
+            let rest = rest.trim_start_matches("cannot remove ");
+            let rest = rest.trim_start_matches(['\'', '"']).strip_prefix(&*path)?;
+            rest.starts_with(['/', ':', '\'']).then_some(rest)
+        })
+        .collect();
+    if is_privacy_protected(p) && own.iter().any(|line| line.contains(NOT_PERMITTED)) {
+        return MACOS_PROTECTED.to_string();
+    }
+    let reason = own.last().and_then(|line| line.rsplit_once(": "));
+    reason.map_or(error, |(_, why)| why).to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -228,8 +264,9 @@ fn is_access_denied(e: &trash::Error) -> bool {
         if source.kind() == ErrorKind::PermissionDenied)
 }
 
-fn io_reason(e: &std::io::Error) -> String {
+fn io_reason(p: &Path, e: &std::io::Error) -> String {
     match e.kind() {
+        _ if is_blocked(p, e) => MACOS_PROTECTED.to_string(),
         ErrorKind::PermissionDenied => PERMISSION_DENIED.to_string(),
         ErrorKind::NotFound => "tidak ditemukan".to_string(),
         _ => e.to_string(),
@@ -891,10 +928,11 @@ mod tests {
     #[test]
     fn only_file_permission_errors_from_finder_count_as_denied() {
         let reason = |text: &str| {
-            trash_reason(&trash::Error::Os {
+            let e = trash::Error::Os {
                 code: 1,
                 description: format!("stderr: execution error: Finder got an error: {text}\n"),
-            })
+            };
+            trash_reason(Path::new("/x/a"), &e, || FullDiskAccess::Denied)
         };
         assert_eq!(reason("Izin tidak cukup. (-5000)"), PERMISSION_DENIED);
         for other in [
@@ -905,5 +943,53 @@ mod tests {
         ] {
             assert_ne!(reason(other), PERMISSION_DENIED, "{other}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_protection_is_not_a_file_permission_problem() {
+        let data = Path::new("/Users/x/Library/Containers/com.foo.Bar");
+        let app = Path::new("/Applications/Bar.app");
+        let error = std::io::Error::from_raw_os_error;
+        assert_eq!(io_reason(data, &error(libc::EPERM)), MACOS_PROTECTED);
+        // Milik root sungguhan: hak admin menolong.
+        assert_eq!(io_reason(data, &error(libc::EACCES)), PERMISSION_DENIED);
+        assert_eq!(io_reason(app, &error(libc::EPERM)), PERMISSION_DENIED);
+
+        let finder = |path, text: &str, access| {
+            let description = format!("Finder got an error: {text}\n");
+            let e = trash::Error::Os {
+                code: 1,
+                description,
+            };
+            trash_reason(path, &e, || access)
+        };
+        let denied = "Izin tidak cukup. (-5000)";
+        use FullDiskAccess::{Denied, Granted};
+        assert_eq!(finder(data, denied, Denied), MACOS_PROTECTED);
+        assert_eq!(finder(data, denied, Granted), PERMISSION_DENIED);
+        assert_eq!(finder(app, denied, Denied), PERMISSION_DENIED);
+        let text = "Operation not permitted (1)";
+        assert_eq!(finder(data, text, Granted), MACOS_PROTECTED);
+        assert_ne!(finder(data, "Dibatalkan. (-128)", Denied), MACOS_PROTECTED);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn elevated_failure_is_explained_per_path() {
+        let root = "/Users/x/Library/Containers";
+        let error = format!(
+            "gagal (exit status: 1): 0:99: execution error: rm: {root}/com.foo.Bar/Data: \
+             Operation not permitted\rrm: {root}/com.foo.Bar: Operation not permitted\r\
+             rm: /opt/x: Read-only file system (1)"
+        );
+        let reason = |path: &str| elevated_reason(Path::new(path), &error);
+        assert_eq!(reason(&format!("{root}/com.foo.Bar")), MACOS_PROTECTED);
+        assert_eq!(reason("/opt/x"), "Read-only file system (1)");
+        // Nama yang hanya berawalan sama bukan path yang sama.
+        assert_eq!(reason(&format!("{root}/com.foo.Ba")), error);
+        let canceled = "User canceled. (-128)";
+        let data = PathBuf::from(format!("{root}/com.foo.Bar"));
+        assert_eq!(elevated_reason(&data, canceled), canceled);
     }
 }

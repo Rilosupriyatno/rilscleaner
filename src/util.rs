@@ -26,11 +26,15 @@ pub fn human_size(bytes: u64) -> String {
 /// Tanggal seperti `"29 Des 2026"`, menurut zona waktu komputer ini (di
 /// Windows: UTC).
 pub fn human_date(time: SystemTime) -> String {
-    let secs = match time.duration_since(UNIX_EPOCH) {
+    let secs = unix_secs(time);
+    date_text(secs + utc_offset(secs))
+}
+
+fn unix_secs(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
         Ok(after) => after.as_secs() as i64,
         Err(before) => -(before.duration().as_secs() as i64),
-    };
-    date_text(secs + utc_offset(secs))
+    }
 }
 
 #[cfg(unix)]
@@ -51,11 +55,17 @@ fn utc_offset(_secs: i64) -> i64 {
     0
 }
 
-/// Tanggal Gregorian dari detik Unix (algoritma `civil_from_days` Hinnant).
 fn date_text(secs: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
     ];
+    let (year, month, day) = civil_date(secs);
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
+/// Tahun, bulan (1-12), dan tanggal Gregorian dari detik Unix (algoritma
+/// `civil_from_days` Hinnant).
+fn civil_date(secs: i64) -> (i64, i64, i64) {
     // Hari sejak 1 Maret 0000, supaya hari kabisat jatuh di akhir tahun.
     let days = secs.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
@@ -66,7 +76,42 @@ fn date_text(secs: i64) -> String {
     let month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month + 2) / 5 + 1;
     let year = year_of_era + era * 400 + i64::from(month >= 10);
-    format!("{day} {} {year}", MONTHS[((month + 2) % 12) as usize])
+    (year, (month + 2) % 12 + 1, day)
+}
+
+/// Waktu setempat gaya ISO 8601: `"2026-12-29T18:21:55+07:00"`.
+pub(crate) fn timestamp(time: SystemTime) -> String {
+    let secs = unix_secs(time);
+    timestamp_text(secs, utc_offset(secs))
+}
+
+fn timestamp_text(secs: i64, offset: i64) -> String {
+    let local = secs + offset;
+    let (year, month, day) = civil_date(local);
+    let time = local.rem_euclid(86_400);
+    let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let zone = offset.abs() / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+        zone / 60,
+        zone % 60
+    )
+}
+
+/// Buka file teks dengan aplikasi bawaannya.
+pub(crate) fn open_file(path: &Path) {
+    let program = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    let mut command = Command::new(program);
+    command.arg(path);
+    // Ditunggu di thread lain agar tidak menjadi zombie.
+    std::thread::spawn(move || command.status());
 }
 
 /// Tampilkan `path` di pengelola file sistem.
@@ -164,6 +209,13 @@ pub(crate) fn output_with_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_carry_their_offset() {
+        assert_eq!(timestamp_text(0, 0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(timestamp_text(0, 7 * 3600), "1970-01-01T07:00:00+07:00");
+        assert_eq!(timestamp_text(0, -12_600), "1969-12-31T20:30:00-03:30");
+    }
 
     #[test]
     fn formats_base_1024_with_one_decimal() {
