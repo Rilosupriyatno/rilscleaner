@@ -1,0 +1,1392 @@
+//! Tab File Besar: file besar, file lama, duplikat, artefak build, dan sisa
+//! agent.
+
+use super::flow::{
+    Busy, Deletion, Event, Flow, Guard, Step, Task, ask_delete, kills_for, processes, unix_now,
+};
+use super::list::{self, Check, Hit, Row, Tag};
+use super::monitor::chip;
+use super::send::{Stamp, Taildrop, stamp};
+use super::uninstall::{danger_button, date_cell};
+use super::{AMBER, Confirm, DIM, TEAL, TEXT, Toast, ToastKind};
+use crate::artifacts::{
+    Artifact, ArtifactKind, agent_leftovers, classify_dir, find_artifacts, global_caches,
+    mark_in_use, mark_opened,
+};
+use crate::dupes::{DupeGroup, find_duplicates, unsafe_deletions, validate_selection};
+use crate::files::{
+    DEFAULT_MIN_BYTES, OLD_DEFAULT_DAYS, OLD_DEFAULT_MIN_BYTES, ScanFilter, openers, scan_large,
+};
+use crate::identify::{FileKind, is_hidden, kind_of};
+use crate::safety::normalize;
+use crate::util::{human_size, reveal};
+use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+const MB: u64 = 1024 * 1024;
+const DUPE_MIN_BYTES: u64 = MB;
+/// Pemakai file dicari untuk sekian file terbesar seusai memindai.
+const MAX_OPENER_CHECKS: usize = 200;
+const IN_USE: &str = "sedang dipakai";
+const OPENERS_NOTE: &str = "Pemakai milik user lain atau sistem bisa tidak terlihat, jadi file tanpa pemakai belum tentu bebas.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Big,
+    Old,
+    Dupes,
+    Build,
+    Agent,
+}
+
+impl Mode {
+    const ALL: [(Mode, &str, &str); 5] = [
+        (Mode::Big, "File Besar", "File di atas ukuran tertentu"),
+        (
+            Mode::Old,
+            "File Lama",
+            "File minimal 10 MB yang lama tidak dibuka atau diubah",
+        ),
+        (
+            Mode::Dupes,
+            "Duplikat",
+            "File minimal 1 MB dengan isi sama persis",
+        ),
+        (
+            Mode::Build,
+            "Artefak Build",
+            "Hasil build, dependensi, dan cache yang bisa dibuat ulang",
+        ),
+        (
+            Mode::Agent,
+            "Sisa Agent",
+            "Folder sementara yang ditinggalkan AI agent dan test",
+        ),
+    ];
+
+    fn lists_files(self) -> bool {
+        matches!(self, Mode::Big | Mode::Old | Mode::Dupes)
+    }
+
+    fn can_send(self) -> bool {
+        matches!(self, Mode::Big | Mode::Old)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Item {
+    path: PathBuf,
+    size: u64,
+    /// Waktu untuk kolom "Diubah" atau "Terakhir dipakai".
+    time: Option<std::time::SystemTime>,
+    /// Keadaan file saat dipindai, bila perubahannya membatalkan penghapusan.
+    stamp: Option<Stamp>,
+    /// `None` untuk artefak.
+    kind: Option<FileKind>,
+    hidden: bool,
+    /// Nomor kelompok; selalu 0 di mode tanpa kelompok.
+    group: usize,
+    checked: bool,
+    /// Salinan duplikat yang paling lama.
+    original: bool,
+    openers: Vec<(u32, String)>,
+    artifact: Option<Artifact>,
+}
+
+impl Item {
+    fn file(path: PathBuf, size: u64, root: &Path) -> Self {
+        Item {
+            hidden: is_hidden(&path, root),
+            kind: Some(kind_of(&path)),
+            path,
+            size,
+            time: None,
+            stamp: None,
+            group: 0,
+            checked: false,
+            original: false,
+            openers: Vec::new(),
+            artifact: None,
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match (&self.artifact, self.kind) {
+            (Some(art), _) => art.kind.label(),
+            (None, Some(kind)) => kind.label(),
+            (None, None) => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Group {
+    title: String,
+    open: bool,
+}
+
+/// Hasil pindai satu mode.
+#[derive(Default)]
+struct Page {
+    scanned: bool,
+    stopped: bool,
+    skipped: usize,
+    items: Vec<Item>,
+    /// Kosong di mode tanpa kelompok.
+    groups: Vec<Group>,
+    /// Di mode Duplikat, nomornya sama dengan `groups`.
+    dupes: Vec<DupeGroup>,
+    kind: Option<FileKind>,
+    hidden_only: bool,
+    /// Alasan pilihan ditolak inti; hilang saat pilihannya berubah.
+    block: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Group(usize),
+    Item(usize),
+}
+
+impl Page {
+    fn shows(&self, item: &Item) -> bool {
+        (!self.hidden_only || item.hidden) && (self.kind.is_none() || item.kind == self.kind)
+    }
+
+    /// Yang dicentang dan lolos filter: yang tidak terlihat tidak pernah ikut
+    /// dihapus. Isi kelompok yang ditutup tetap ikut.
+    fn chosen(&self) -> impl Iterator<Item = &Item> {
+        self.items
+            .iter()
+            .filter(|item| item.checked && self.shows(item))
+    }
+
+    /// Baris tabel; `items` sudah urut per kelompok.
+    fn lines(&self) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let mut last = None;
+        for (i, item) in self.items.iter().enumerate() {
+            if !self.shows(item) {
+                continue;
+            }
+            if let Some(group) = self.groups.get(item.group) {
+                if last != Some(item.group) {
+                    lines.push(Line::Group(item.group));
+                    last = Some(item.group);
+                }
+                if !group.open {
+                    continue;
+                }
+            }
+            lines.push(Line::Item(i));
+        }
+        lines
+    }
+
+    /// Alasan pilihan ini tidak boleh dihapus. Pemeriksaan cepat untuk tiap
+    /// frame; inti memeriksa ulang dengan path aslinya sebelum menghapus.
+    fn blocked(&self) -> Option<String> {
+        if self.block.is_some() {
+            return self.block.clone();
+        }
+        let mut kept = vec![false; self.dupes.len()];
+        for item in &self.items {
+            if let Some(kept) = kept.get_mut(item.group) {
+                *kept |= !(item.checked && self.shows(item));
+            }
+        }
+        let full = self
+            .items
+            .iter()
+            .find(|item| kept.get(item.group) == Some(&false))?;
+        let name = full.path.file_name().unwrap_or_default().to_string_lossy();
+        Some(format!("Sisakan minimal satu salinan \"{name}\""))
+    }
+
+    fn remove(&mut self, gone: &HashSet<PathBuf>) {
+        self.items.retain(|item| !gone.contains(&item.path));
+        for group in &mut self.dupes {
+            group.files.retain(|path| !gone.contains(path));
+        }
+        // Salinan terakhir bukan duplikat lagi.
+        let dupes = &self.dupes;
+        self.items
+            .retain(|item| dupes.get(item.group).is_none_or(|g| g.files.len() > 1));
+    }
+
+    fn select(&mut self, on: bool, home: Option<&Path>) {
+        self.block = None;
+        for i in 0..self.items.len() {
+            let checked = on && self.shows(&self.items[i]) && default_choice(&self.items[i], home);
+            self.items[i].checked = checked;
+        }
+    }
+}
+
+/// Pilihan bawaan sebuah item: semua salinan kecuali yang asli, dan artefak
+/// yang aman. File biasa selalu boleh.
+fn default_choice(item: &Item, home: Option<&Path>) -> bool {
+    match &item.artifact {
+        Some(art) => preselect(art, home),
+        None => !item.original,
+    }
+}
+
+/// Cache alat di folder tersembunyi home (mis. `~/.npm`) dan cache global
+/// dipakai bersama semua proyek, jadi user harus memilihnya sendiri.
+fn preselect(art: &Artifact, home: Option<&Path>) -> bool {
+    let in_hidden_home = home.is_none_or(|home| {
+        let (path, home) = (normalize(&art.path), normalize(home));
+        path.strip_prefix(&home)
+            .is_some_and(|rest| rest.starts_with("/."))
+    });
+    !art.in_use && art.kind != ArtifactKind::GlobalCache && !in_hidden_home
+}
+
+fn dupe_page(dupes: Vec<DupeGroup>, root: &Path) -> Page {
+    let mut items = Vec::new();
+    for (group, dupe) in dupes.iter().enumerate() {
+        for (i, path) in dupe.files.iter().enumerate() {
+            let mut item = Item::file(path.clone(), dupe.size, root);
+            item.time = stamp(path).and_then(|(_, modified)| modified);
+            item.group = group;
+            item.original = i == 0;
+            item.checked = i > 0;
+            items.push(item);
+        }
+    }
+    let groups = dupes
+        .iter()
+        .map(|dupe| Group {
+            title: dupe.files[0]
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            open: true,
+        })
+        .collect();
+    Page {
+        items,
+        groups,
+        dupes,
+        ..Default::default()
+    }
+}
+
+/// Dikelompokkan per proyek atau sesi; kelompok terbesar dulu.
+fn artifact_page(arts: Vec<Artifact>, home: Option<&Path>) -> Page {
+    let mut totals: HashMap<PathBuf, u64> = HashMap::new();
+    for art in &arts {
+        *totals.entry(art.project.clone()).or_default() += art.size;
+    }
+    let mut projects: Vec<(PathBuf, u64)> = totals.into_iter().collect();
+    projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let numbers: HashMap<&PathBuf, usize> = projects
+        .iter()
+        .enumerate()
+        .map(|(i, (project, _))| (project, i))
+        .collect();
+    let mut items: Vec<Item> = arts
+        .into_iter()
+        .map(|art| Item {
+            path: art.path.clone(),
+            size: art.size,
+            time: art.last_used,
+            stamp: None,
+            kind: None,
+            hidden: false,
+            group: numbers[&art.project],
+            checked: preselect(&art, home),
+            original: false,
+            openers: Vec::new(),
+            artifact: Some(art),
+        })
+        .collect();
+    items.sort_by_key(|item| (item.group, std::cmp::Reverse(item.size)));
+    let groups = projects
+        .iter()
+        .map(|(project, _)| Group {
+            title: project.display().to_string(),
+            open: true,
+        })
+        .collect();
+    Page {
+        items,
+        groups,
+        ..Default::default()
+    }
+}
+
+struct Request {
+    mode: Mode,
+    root: PathBuf,
+    min_bytes: u64,
+    days: u32,
+}
+
+/// Berjalan di thread latar.
+fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
+    let step = |count| progress.store(count, Ordering::Relaxed);
+    let (root, home) = (&request.root, dirs::home_dir());
+    let files = |filter: ScanFilter| {
+        let old = filter.older_than_days.is_some();
+        let result = scan_large(root, &filter, cancel, &step);
+        let items = result.files.into_iter().map(|file| Item {
+            time: if old { file.last_used } else { file.modified },
+            // File lama yang berubah lagi berarti sudah dipakai.
+            stamp: old.then_some((file.size, file.modified)),
+            hidden: file.hidden,
+            kind: Some(file.kind),
+            path: file.path,
+            size: file.size,
+            group: 0,
+            checked: false,
+            original: false,
+            openers: Vec::new(),
+            artifact: None,
+        });
+        Page {
+            items: items.collect(),
+            skipped: result.skipped,
+            ..Default::default()
+        }
+    };
+    let mut page = match request.mode {
+        Mode::Big => files(ScanFilter {
+            min_bytes: request.min_bytes,
+            older_than_days: None,
+        }),
+        Mode::Old => files(ScanFilter {
+            min_bytes: OLD_DEFAULT_MIN_BYTES,
+            older_than_days: Some(request.days),
+        }),
+        Mode::Dupes => dupe_page(find_duplicates(root, DUPE_MIN_BYTES, cancel, &step), root),
+        Mode::Build => {
+            let mut arts = find_artifacts(root, cancel, &step);
+            let mut seen: HashSet<PathBuf> = arts.iter().map(|a| a.path.clone()).collect();
+            if !cancel.load(Ordering::Relaxed) {
+                arts.extend(
+                    global_caches()
+                        .into_iter()
+                        .filter(|a| seen.insert(a.path.clone())),
+                );
+            }
+            mark_in_use(&mut arts, &processes());
+            artifact_page(arts, home.as_deref())
+        }
+        Mode::Agent => {
+            let mut arts = agent_leftovers();
+            mark_in_use(&mut arts, &processes());
+            mark_opened(&mut arts);
+            artifact_page(arts, home.as_deref())
+        }
+    };
+    page.scanned = true;
+    page.stopped = cancel.load(Ordering::Relaxed);
+    page
+}
+
+/// Keadaan terbaru artefak yang sama; yang hilang atau bukan artefak lagi tidak
+/// ikut. Lambat, jadi hanya di thread latar.
+fn recheck(mode: Mode, arts: &[Artifact]) -> Vec<Artifact> {
+    let mut now: Vec<Artifact> = if mode == Mode::Agent {
+        // Sekaligus menilai ulang waktu ubah tiap sesi.
+        let wanted: HashSet<&PathBuf> = arts.iter().map(|a| &a.path).collect();
+        let mut fresh = agent_leftovers();
+        fresh.retain(|a| wanted.contains(&a.path));
+        fresh
+    } else {
+        let same = |a: &&Artifact| match a.kind {
+            ArtifactKind::GlobalCache => a.path.symlink_metadata().is_ok_and(|meta| meta.is_dir()),
+            kind => classify_dir(&a.path) == Some(kind),
+        };
+        let fresh = |a: &Artifact| Artifact {
+            in_use: false,
+            ..a.clone()
+        };
+        arts.iter().filter(same).map(fresh).collect()
+    };
+    mark_in_use(&mut now, &processes());
+    mark_opened(&mut now);
+    now
+}
+
+/// Artefak yang batal dihapus: hilang, atau baru terlihat dipakai setelah user
+/// memilihnya. Yang sudah berlabel "sedang dipakai" saat dipilih tetap ikut.
+fn newly_unsafe(chosen: &[Artifact], now: &[Artifact]) -> Vec<(PathBuf, String)> {
+    chosen
+        .iter()
+        .filter_map(|art| {
+            let reason = match now.iter().find(|n| n.path == art.path) {
+                None => "sudah hilang atau berubah",
+                Some(n) if n.in_use && !art.in_use => "baru saja terlihat dipakai",
+                Some(_) => return None,
+            };
+            Some((art.path.clone(), reason.to_string()))
+        })
+        .collect()
+}
+
+fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
+    let rejected = newly_unsafe(&arts, &recheck(mode, &arts));
+    let skipped: HashSet<&PathBuf> = rejected.iter().map(|(path, _)| path).collect();
+    arts.retain(|a| !skipped.contains(&a.path));
+    if arts.is_empty() {
+        let text = "Semua yang dipilih baru saja dipakai atau sudah berubah. Pindai ulang.";
+        return Step::End(ToastKind::Info, text.into());
+    }
+    let mut note = String::from(
+        "Pemakaian tidak selalu terdeteksi, jadi pastikan tidak ada build atau agent yang \
+         sedang memakainya.",
+    );
+    let in_use = arts.iter().filter(|a| a.in_use).count();
+    if in_use > 0 {
+        note += &format!("\nPeringatan: {in_use} item yang dipilih sedang dipakai.");
+    }
+    if !rejected.is_empty() {
+        note += &format!(
+            "\n{} item dilewati karena baru dipakai atau berubah.",
+            rejected.len()
+        );
+    }
+    Step::Ask(ask_delete(Deletion {
+        title: format!("Hapus {} artefak?", arts.len()),
+        note,
+        // Tiap artefak diperiksa sekaligus: pemeriksaannya memindai ulang temp.
+        batches: vec![arts.iter().map(|a| (a.path.clone(), a.size)).collect()],
+        kills: Vec::new(),
+        untouched: Vec::new(),
+        permanent: true,
+        guard: Arc::new(move |paths| {
+            let mut batch = arts.clone();
+            batch.retain(|a| paths.contains(&a.path));
+            newly_unsafe(&batch, &recheck(mode, &batch))
+        }),
+    }))
+}
+
+struct Chosen {
+    path: PathBuf,
+    size: u64,
+    stamp: Option<Stamp>,
+    group: usize,
+}
+
+/// Menolak yang bukan file biasa lagi atau berubah sejak `stamps` dicatat.
+fn unchanged_guard(stamps: HashMap<PathBuf, Stamp>) -> Guard {
+    Arc::new(move |paths| {
+        paths
+            .iter()
+            .filter_map(|path| {
+                let reason = match (stamp(path), stamps.get(path)) {
+                    (None, _) => "sudah hilang atau bukan file biasa",
+                    (Some(now), Some(before)) if now != *before => "berubah sejak dipilih",
+                    _ => return None,
+                };
+                Some((path.clone(), reason.to_string()))
+            })
+            .collect()
+    })
+}
+
+fn dupe_guard(groups: Vec<DupeGroup>) -> Guard {
+    Arc::new(move |paths| {
+        let batch: HashSet<PathBuf> = paths.iter().cloned().collect();
+        unsafe_deletions(&groups, &batch)
+    })
+}
+
+/// `dupes` kosong di luar mode Duplikat.
+fn prepare_files(chosen: Vec<Chosen>, dupes: Vec<DupeGroup>) -> Step {
+    let paths: Vec<PathBuf> = chosen.iter().map(|c| c.path.clone()).collect();
+    if let Err(why) = validate_selection(&dupes, &paths.iter().cloned().collect()) {
+        return Step::Blocked(why);
+    }
+    let asked_at = unix_now();
+    let (kills, untouched) = kills_for(&openers(&paths), &processes(), asked_at);
+    let stamps = chosen
+        .iter()
+        .filter_map(|c| Some((c.path.clone(), c.stamp?)))
+        .collect();
+    let mut batches: Vec<Vec<(PathBuf, u64)>> = Vec::new();
+    let guard = if dupes.is_empty() {
+        batches.push(chosen.into_iter().map(|c| (c.path, c.size)).collect());
+        unchanged_guard(stamps)
+    } else {
+        // Per kelompok, supaya isinya dibaca ulang tepat sebelum dihapus.
+        batches.resize_with(dupes.len(), Vec::new);
+        for c in chosen {
+            batches[c.group].push((c.path, c.size));
+        }
+        batches.retain(|batch| !batch.is_empty());
+        dupe_guard(dupes)
+    };
+    Step::Ask(ask_delete(Deletion {
+        title: format!("Hapus {} file?", paths.len()),
+        note: OPENERS_NOTE.into(),
+        batches,
+        kills,
+        untouched,
+        permanent: false,
+        guard,
+    }))
+}
+
+struct Scan {
+    mode: Mode,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    task: Task<Page>,
+}
+
+type Openers = HashMap<PathBuf, Vec<(u32, String)>>;
+
+pub struct Files {
+    ctx: egui::Context,
+    mode: Mode,
+    pages: [Page; Mode::ALL.len()],
+    root: String,
+    build_root: String,
+    min_mb: u64,
+    days: u32,
+    scan: Option<Scan>,
+    openers: Option<(Mode, Task<Openers>)>,
+    flow: Flow,
+    /// Mode yang sedang dihapus.
+    deleting: Mode,
+    taildrop: Taildrop,
+    /// File terkirim yang menunggu giliran ditanyakan untuk dihapus.
+    sent: Vec<(PathBuf, Stamp)>,
+    toasts: Vec<Toast>,
+}
+
+/// `~` di awal diganti folder home.
+fn expand(text: &str, home: Option<&Path>) -> PathBuf {
+    let text = text.trim();
+    match (text.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+impl Files {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let home = dirs::home_dir().unwrap_or_default();
+        let development = home.join("Development");
+        let build_root = if development.is_dir() {
+            &development
+        } else {
+            &home
+        };
+        Files {
+            ctx: ctx.clone(),
+            mode: Mode::Big,
+            pages: Default::default(),
+            root: home.display().to_string(),
+            build_root: build_root.display().to_string(),
+            min_mb: DEFAULT_MIN_BYTES / MB,
+            days: OLD_DEFAULT_DAYS,
+            scan: None,
+            openers: None,
+            flow: Flow::new(ctx),
+            deleting: Mode::Big,
+            taildrop: Taildrop::new(ctx),
+            sent: Vec::new(),
+            toasts: Vec::new(),
+        }
+    }
+
+    fn page(&mut self, mode: Mode) -> &mut Page {
+        &mut self.pages[mode as usize]
+    }
+
+    fn start_scan(&mut self) {
+        let mode = self.mode;
+        let text = if mode == Mode::Build {
+            &self.build_root
+        } else {
+            &self.root
+        };
+        let root = expand(text, dirs::home_dir().as_deref());
+        if mode != Mode::Agent && !(root.is_absolute() && root.is_dir()) {
+            let text = format!("Folder tidak ditemukan: {}", root.display());
+            self.toasts.push(Toast::new(ToastKind::Error, text));
+            return;
+        }
+        let request = Request {
+            mode,
+            root,
+            min_bytes: self.min_mb * MB,
+            days: self.days,
+        };
+        let (cancel, progress) = (Arc::<AtomicBool>::default(), Arc::<AtomicU64>::default());
+        let (stop, count) = (cancel.clone(), progress.clone());
+        let task = Task::spawn(&self.ctx, move |feed| {
+            feed.send(scan(&request, &stop, &count));
+        });
+        *self.page(mode) = Page::default();
+        self.scan = Some(Scan {
+            mode,
+            cancel,
+            progress,
+            task,
+        });
+    }
+
+    fn check_openers(&mut self, mode: Mode) {
+        let items = self.page(mode).items.iter().take(MAX_OPENER_CHECKS);
+        let paths: Vec<PathBuf> = items.map(|item| item.path.clone()).collect();
+        let task = Task::spawn(&self.ctx, move |feed| {
+            feed.send(openers(&paths));
+        });
+        self.openers = Some((mode, task));
+    }
+
+    /// Ambil hasil dari thread latar; mengembalikan toast untuk ditampilkan.
+    pub fn poll(&mut self) -> Vec<Toast> {
+        if let Some(scan) = &mut self.scan {
+            let mode = scan.mode;
+            if let Some(page) = scan.task.poll().pop() {
+                self.scan = None;
+                *self.page(mode) = page;
+                if mode.can_send() {
+                    self.check_openers(mode);
+                }
+            } else if scan.task.is_finished() {
+                self.scan = None;
+                let text = "Pemindaian terhenti karena kesalahan internal.";
+                self.toasts.push(Toast::new(ToastKind::Error, text));
+            }
+        }
+        if let Some((mode, task)) = &mut self.openers {
+            let mode = *mode;
+            let found = task.poll().pop();
+            if task.is_finished() || found.is_some() {
+                self.openers = None;
+            }
+            for item in &mut self.page(mode).items {
+                if let Some(users) = found.as_ref().and_then(|f| f.get(&item.path)) {
+                    item.openers = users.clone();
+                }
+            }
+        }
+        match self.flow.poll() {
+            None => {}
+            Some(Event::Toast(toast)) => self.toasts.push(toast),
+            Some(Event::Blocked(why)) => {
+                let mode = self.deleting;
+                self.page(mode).block = Some(why);
+            }
+            Some(Event::Done(outcome)) => {
+                let gone = outcome.gone();
+                self.pages.iter_mut().for_each(|page| page.remove(&gone));
+                self.toasts.extend(outcome.toasts());
+            }
+        }
+        let sent = self.taildrop.poll();
+        self.sent.extend(sent);
+        if !self.sent.is_empty() && !self.flow.is_busy() {
+            let chosen = std::mem::take(&mut self.sent)
+                .into_iter()
+                .map(|(path, stamp)| Chosen {
+                    path,
+                    size: stamp.0,
+                    stamp: Some(stamp),
+                    group: 0,
+                })
+                .collect();
+            self.flow.start(Busy::new("Menyiapkan…"), move |_| {
+                prepare_files(chosen, Vec::new())
+            });
+        }
+        std::mem::take(&mut self.toasts)
+    }
+
+    fn start_delete(&mut self) {
+        let mode = self.mode;
+        self.deleting = mode;
+        let page = &self.pages[mode as usize];
+        let busy = Busy::new("Memeriksa pemakaian…");
+        if mode.lists_files() {
+            let chosen = page.chosen().map(|item| Chosen {
+                path: item.path.clone(),
+                size: item.size,
+                stamp: item.stamp,
+                group: item.group,
+            });
+            let (chosen, dupes) = (chosen.collect(), page.dupes.clone());
+            self.flow.start(busy, move |_| prepare_files(chosen, dupes));
+        } else {
+            let arts = page.chosen().filter_map(|item| item.artifact.clone());
+            let arts = arts.collect();
+            self.flow
+                .start(busy, move |_| prepare_artifacts(mode, arts));
+        }
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.taildrop.dialog_open()
+    }
+
+    pub fn show_dialog(&mut self, ctx: &egui::Context) {
+        self.taildrop.show_dialog(ctx);
+    }
+
+    /// Dipanggil saat aplikasi ditutup.
+    pub fn shutdown(&mut self) {
+        if let Some(scan) = &self.scan {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
+        self.taildrop.shutdown();
+    }
+
+    /// Mengembalikan dialog yang harus dibuka.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Confirm> {
+        let confirm = if ui.is_enabled() {
+            self.flow.confirm()
+        } else {
+            None
+        };
+        ui.horizontal(|ui| {
+            ui.heading("File Besar");
+            self.flow.status(ui);
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (mode, name, help) in Mode::ALL {
+                let active = self.mode == mode;
+                if chip(ui, name, None, active).on_hover_text(help).clicked() {
+                    self.mode = mode;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        self.scan_bar(ui);
+        self.taildrop.show_transfers(ui);
+        if self.flow.is_busy() {
+            ui.disable();
+        }
+        if self.pages[self.mode as usize].scanned {
+            self.results(ui);
+        } else {
+            let scanning = self.scan.as_ref().is_some_and(|s| s.mode == self.mode);
+            let text = match self.mode {
+                _ if scanning => "Memindai… hasilnya tampil setelah selesai atau dibatalkan.",
+                Mode::Big | Mode::Old | Mode::Dupes => {
+                    "Pilih folder lalu tekan Scan. File tersembunyi ikut dipindai; disk lain \
+                     yang terpasang di dalam folder itu tidak."
+                }
+                Mode::Build => "Pilih folder proyek lalu tekan Scan. Cache global ikut dicari.",
+                Mode::Agent => "Tekan Scan untuk mencari sisa agent di folder sementara.",
+            };
+            list::placeholder(ui, text);
+        }
+        confirm
+    }
+
+    fn scan_bar(&mut self, ui: &mut egui::Ui) {
+        if let Some(scan) = &self.scan {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let cancelling = scan.cancel.load(Ordering::Relaxed);
+                let count = scan.progress.load(Ordering::Relaxed);
+                let name = Mode::ALL[scan.mode as usize].1;
+                ui.label(format!("Memindai {name}… {count} entri diperiksa"));
+                let button = egui::Button::new(if cancelling {
+                    "Membatalkan…"
+                } else {
+                    "Batal"
+                });
+                if ui.add_enabled(!cancelling, button).clicked() {
+                    scan.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let mode = self.mode;
+        // Memindai ulang akan mengganti daftar yang sedang dihapus.
+        let idle = !self.flow.is_busy();
+        ui.add_enabled_ui(idle, |ui| {
+            if mode != Mode::Agent {
+                ui.horizontal(|ui| {
+                    ui.label("Folder");
+                    let root = if mode == Mode::Build {
+                        &mut self.build_root
+                    } else {
+                        &mut self.root
+                    };
+                    ui.add(egui::TextEdit::singleline(root).desired_width(380.0))
+                        .on_hover_text("Ketik path, atau jatuhkan folder ke jendela ini");
+                    for (name, path) in shortcuts() {
+                        if ui.button(name).clicked() {
+                            *root = path.display().to_string();
+                        }
+                    }
+                    let dropped = ui.input(|i| i.raw.dropped_files.first()?.path.clone());
+                    if let Some(path) = dropped.filter(|p| p.is_dir()) {
+                        *root = path.display().to_string();
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                match mode {
+                    Mode::Big => {
+                        ui.label("Ukuran minimum");
+                        let slider = egui::Slider::new(&mut self.min_mb, 100..=10 * 1024)
+                            .logarithmic(true)
+                            .custom_formatter(|mb, _| human_size(mb as u64 * MB))
+                            .custom_parser(parse_mb);
+                        ui.add(slider);
+                    }
+                    Mode::Old => {
+                        ui.label("Tidak dipakai selama");
+                        ui.add(egui::Slider::new(&mut self.days, 30..=1095).suffix(" hari"));
+                    }
+                    _ => {}
+                }
+                let scan = egui::Button::new(
+                    egui::RichText::new("Scan")
+                        .strong()
+                        .color(egui::Color32::BLACK),
+                )
+                .fill(TEAL);
+                if ui.add(scan).clicked() {
+                    self.start_scan();
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn results(&mut self, ui: &mut egui::Ui) {
+        let mode = self.mode;
+        let page = &mut self.pages[mode as usize];
+        if mode.lists_files() && !page.items.is_empty() {
+            page.filters(ui);
+        }
+        let (mut delete, mut send) = (false, false);
+        ui.horizontal(|ui| {
+            let blocked = page.blocked();
+            let count = page.chosen().count();
+            let size = page.chosen().map(|item| item.size).sum();
+            let name = if mode.lists_files() {
+                "Hapus Paksa terpilih"
+            } else {
+                "Hapus terpilih"
+            };
+            let text = format!("{name} ({count}  ·  {})", human_size(size));
+            delete = danger_button(ui, count > 0 && blocked.is_none(), text);
+            if mode.can_send() {
+                send = self.taildrop.button(ui, count);
+            }
+            let home = dirs::home_dir();
+            let all = if mode.can_send() {
+                "Pilih semua"
+            } else {
+                "Pilih yang disarankan"
+            };
+            if ui.button(all).clicked() {
+                page.select(true, home.as_deref());
+            }
+            if ui.button("Kosongkan").clicked() {
+                page.select(false, None);
+            }
+            match blocked {
+                Some(why) => ui.colored_label(AMBER, why),
+                None => ui.colored_label(DIM, page.summary()),
+            };
+        });
+        ui.add_space(4.0);
+        page.table(ui, mode);
+        if delete {
+            self.start_delete();
+        } else if send {
+            let files = self.pages[mode as usize].chosen();
+            let files = files.map(|item| (item.path.clone(), item.size)).collect();
+            self.taildrop.open(files);
+        }
+    }
+}
+
+/// Angka di kotak slider: "2 GB", "700 MB", atau megabyte tanpa satuan.
+fn parse_mb(text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase().replace(',', ".");
+    let (number, scale) = if let Some(number) = text.strip_suffix("gb") {
+        (number, 1024.0)
+    } else {
+        (text.strip_suffix("mb").unwrap_or(&text), 1.0)
+    };
+    Some(number.trim().parse::<f64>().ok()? * scale)
+}
+
+fn shortcuts() -> Vec<(&'static str, PathBuf)> {
+    let temp = if cfg!(windows) {
+        ("%TEMP%", std::env::temp_dir())
+    } else {
+        ("/tmp", PathBuf::from("/tmp"))
+    };
+    let home = dirs::home_dir();
+    let development = home.as_ref().map(|h| h.join("Development"));
+    [
+        ("Home", home),
+        ("Downloads", dirs::download_dir()),
+        (temp.0, Some(temp.1)),
+        ("Development", development.filter(|p| p.is_dir())),
+    ]
+    .into_iter()
+    .filter_map(|(name, path)| Some((name, path?)))
+    .collect()
+}
+
+impl Page {
+    fn summary(&self) -> String {
+        let total = self.items.iter().map(|item| item.size).sum();
+        let mut text = format!("{} item, {}", self.items.len(), human_size(total));
+        if self.skipped > 0 {
+            text += &format!("  ·  {} tidak terbaca", self.skipped);
+        }
+        if self.stopped {
+            text += "  ·  dibatalkan, hasil belum lengkap";
+        }
+        text
+    }
+
+    fn filters(&mut self, ui: &mut egui::Ui) {
+        let mut kinds: Vec<(FileKind, usize)> = Vec::new();
+        for kind in self.items.iter().filter_map(|item| item.kind) {
+            match kinds.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, count)) => *count += 1,
+                None => kinds.push((kind, 1)),
+            }
+        }
+        kinds.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        ui.horizontal_wrapped(|ui| {
+            let hidden = self.items.iter().filter(|item| item.hidden).count();
+            if chip(ui, "Hanya tersembunyi", Some(hidden), self.hidden_only).clicked() {
+                self.hidden_only = !self.hidden_only;
+                self.block = None;
+            }
+            for (kind, count) in kinds {
+                let active = self.kind == Some(kind);
+                if chip(ui, kind.label(), Some(count), active).clicked() {
+                    self.kind = (!active).then_some(kind);
+                    self.block = None;
+                }
+            }
+        });
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, mode: Mode) {
+        let lines = self.lines();
+        if lines.is_empty() {
+            let text = if !self.items.is_empty() {
+                "Tidak ada yang cocok dengan filter."
+            } else if self.stopped {
+                "Pemindaian dibatalkan sebelum menemukan apa pun."
+            } else {
+                "Tidak ditemukan apa pun. Bersih!"
+            };
+            list::placeholder(ui, text);
+            return;
+        }
+        let time = match mode {
+            Mode::Big | Mode::Dupes => "Diubah",
+            _ => "Terakhir dipakai",
+        };
+        let files = [
+            ("Dipakai oleh", 150.0),
+            ("Jenis", 90.0),
+            ("Ukuran", 76.0),
+            (time, 100.0),
+        ];
+        let artifacts = [("Jenis", 210.0), ("Ukuran", 76.0), (time, 100.0)];
+        let columns: &list::Columns = if mode.can_send() {
+            &files
+        } else if mode == Mode::Dupes {
+            &files[1..]
+        } else {
+            &artifacts
+        };
+        let details = self.group_details();
+        let indent = if self.groups.is_empty() { 0.0 } else { 20.0 };
+        list::table(ui, "Nama", columns, lines.len(), |ui, i, rect| {
+            let item = match lines[i] {
+                Line::Group(g) => {
+                    let id = egui::Id::new(("group", mode as usize, g));
+                    let group = &mut self.groups[g];
+                    if list::group_row(ui, rect, id, group.open, &group.title, &details[g]) {
+                        group.open = !group.open;
+                    }
+                    return;
+                }
+                Line::Item(i) => &mut self.items[i],
+            };
+            let mut cells = vec![
+                (item.kind_label().into(), DIM),
+                (human_size(item.size), TEXT),
+                date_cell(item.time),
+            ];
+            if mode.can_send() {
+                cells.insert(0, openers_cell(&item.openers));
+            }
+            let row = Row {
+                path: &item.path,
+                check: Check::from(item.checked),
+                indent,
+                tags: tags(item),
+                cells,
+            };
+            match list::path_row(ui, rect, &row, columns) {
+                Some(Hit::Toggle) => {
+                    item.checked = !item.checked;
+                    self.block = None;
+                }
+                Some(Hit::Reveal) => reveal(&item.path),
+                None => {}
+            }
+        });
+    }
+
+    /// Keterangan kanan tiap kepala kelompok.
+    fn group_details(&self) -> Vec<String> {
+        let mut sums = vec![(0u64, 0u64); self.groups.len()];
+        for item in &self.items {
+            if let Some((count, size)) = sums.get_mut(item.group) {
+                *count += 1;
+                *size += item.size;
+            }
+        }
+        sums.iter()
+            .enumerate()
+            .map(|(g, (count, size))| match self.dupes.get(g) {
+                Some(dupe) => format!(
+                    "{} × {count} salinan  ·  terbuang {}",
+                    human_size(dupe.size),
+                    human_size(dupe.size * count.saturating_sub(1))
+                ),
+                None => format!("{count} item  ·  {}", human_size(*size)),
+            })
+            .collect()
+    }
+}
+
+/// Tanpa pemakai yang terlihat tidak ditulis "tidak dipakai", karena belum
+/// tentu benar.
+fn openers_cell(openers: &[(u32, String)]) -> Tag {
+    match openers {
+        [] => ("—".into(), DIM),
+        [(pid, name)] => (format!("{name} ({pid})"), AMBER),
+        [(pid, name), rest @ ..] => (format!("{name} ({pid}) +{}", rest.len()), AMBER),
+    }
+}
+
+fn tags(item: &Item) -> Vec<Tag> {
+    let in_use = item.artifact.as_ref().is_some_and(|a| a.in_use);
+    let shared = item
+        .artifact
+        .as_ref()
+        .is_some_and(|a| a.kind == ArtifactKind::GlobalCache);
+    [
+        (item.original, "asli", TEAL),
+        (item.hidden, "👁 tersembunyi", DIM),
+        (in_use, IN_USE, AMBER),
+        (shared, "dipakai semua proyek", DIM),
+    ]
+    .into_iter()
+    .filter(|(on, ..)| *on)
+    .map(|(_, text, color)| (text.into(), color))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::write;
+
+    fn art(path: &Path, kind: ArtifactKind, in_use: bool) -> Artifact {
+        Artifact {
+            path: path.into(),
+            kind,
+            project: path.parent().unwrap().into(),
+            size: 10,
+            last_used: None,
+            in_use,
+        }
+    }
+
+    /// Dua grup: tiga salinan `a*` dan dua salinan `b*`.
+    fn dupes() -> (tempfile::TempDir, Page) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("a1", "aa"),
+            ("a2", "aa"),
+            ("a3", "aa"),
+            ("b1", "b"),
+            ("b2", "b"),
+        ] {
+            write(dir.path().join(name), text).unwrap();
+        }
+        let groups = find_duplicates(dir.path(), 1, &AtomicBool::new(false), &|_| {});
+        let page = dupe_page(groups, dir.path());
+        assert_eq!((page.items.len(), page.groups.len()), (5, 2));
+        (dir, page)
+    }
+
+    #[test]
+    fn every_copy_but_the_oldest_is_preselected() {
+        let (_dir, mut page) = dupes();
+        for (g, group) in page.dupes.iter().enumerate() {
+            let items: Vec<_> = page.items.iter().filter(|i| i.group == g).collect();
+            assert_eq!(items[0].path, group.files[0]);
+            assert!(items[0].original && !items[0].checked);
+            assert!(items[1..].iter().all(|i| i.checked && !i.original));
+        }
+        assert_eq!(page.blocked(), None);
+        page.select(false, None);
+        assert_eq!(page.chosen().count(), 0);
+        page.select(true, None);
+        assert_eq!(page.chosen().count(), 3);
+    }
+
+    #[test]
+    fn selecting_a_whole_group_blocks_deletion_until_it_changes() {
+        let (_dir, mut page) = dupes();
+        page.items[0].checked = true;
+        assert!(page.blocked().unwrap().contains("minimal satu"));
+        let chosen = page.chosen().map(|i| Chosen {
+            path: i.path.clone(),
+            size: i.size,
+            stamp: None,
+            group: i.group,
+        });
+        let step = prepare_files(chosen.collect(), page.dupes.clone());
+        assert!(matches!(step, Step::Blocked(why) if why.contains("Sisakan minimal satu")));
+        page.items[0].checked = false;
+        assert_eq!(page.blocked(), None);
+        page.block = Some("ditolak inti".into());
+        assert_eq!(page.blocked().as_deref(), Some("ditolak inti"));
+    }
+
+    #[test]
+    fn duplicates_are_deleted_only_while_a_kept_copy_is_intact() {
+        let (_dir, page) = dupes();
+        let paths: Vec<PathBuf> = page.chosen().map(|i| i.path.clone()).collect();
+        let guard = dupe_guard(page.dupes.clone());
+        assert_eq!(guard(&paths), []);
+        std::fs::remove_file(&page.dupes[0].files[0]).unwrap();
+        let rejected: Vec<PathBuf> = guard(&paths).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(rejected, page.dupes[0].files[1..]);
+    }
+
+    #[test]
+    fn last_copy_leaves_the_duplicate_list() {
+        let (_dir, mut page) = dupes();
+        let gone = page.dupes[0].files[..2].iter().cloned().collect();
+        page.remove(&gone);
+        assert!(page.items.iter().all(|i| i.group == 1));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.lines(), [Line::Group(1), Line::Item(0), Line::Item(1)]);
+        assert_eq!(page.blocked(), None);
+    }
+
+    #[test]
+    fn filtered_out_files_are_never_deleted_but_collapsed_ones_are() {
+        let root = Path::new("/r");
+        let mut page = Page {
+            items: ["/r/a.mp4", "/r/.b.mp4", "/r/c.zip"]
+                .iter()
+                .map(|p| Item::file(p.into(), 1, root))
+                .collect(),
+            ..Default::default()
+        };
+        page.items.iter_mut().for_each(|i| i.checked = true);
+        page.kind = Some(FileKind::Video);
+        assert_eq!(page.chosen().count(), 2);
+        page.hidden_only = true;
+        let left: Vec<_> = page.chosen().map(|i| i.path.clone()).collect();
+        assert_eq!(left, [PathBuf::from("/r/.b.mp4")]);
+        assert_eq!(page.lines(), [Line::Item(1)]);
+
+        let (_dir, mut page) = dupes();
+        page.groups[0].open = false;
+        assert_eq!(page.chosen().count(), 3);
+        assert_eq!(page.lines()[..2], [Line::Group(0), Line::Group(1)]);
+    }
+
+    #[test]
+    fn shared_or_busy_artifacts_are_not_preselected() {
+        let home = Path::new("/home/saya");
+        let check =
+            |path: &str, kind, in_use| preselect(&art(Path::new(path), kind, in_use), Some(home));
+        use ArtifactKind::*;
+        assert!(check("/home/saya/dev/app/target", CargoTarget, false));
+        assert!(check("/tmp/claude-1/s/123/scratchpad", AgentScratch, false));
+        assert!(!check("/home/saya/dev/app/target", CargoTarget, true));
+        assert!(!check(
+            "/home/saya/.npm/_npx/1/node_modules",
+            NodeModules,
+            false
+        ));
+        assert!(!check(
+            "/home/saya/.claude/skills/x/node_modules",
+            NodeModules,
+            false
+        ));
+        assert!(!check("/home/saya/Library/Caches/pip", GlobalCache, false));
+        assert!(!preselect(
+            &art(Path::new("/x/target"), CargoTarget, false),
+            None
+        ));
+    }
+
+    #[test]
+    fn artifact_that_became_busy_or_vanished_is_skipped() {
+        let paths = ["/p/a", "/p/b", "/p/c", "/p/d"].map(Path::new);
+        let kind = ArtifactKind::CargoTarget;
+        let chosen = [
+            art(paths[0], kind, false),
+            art(paths[1], kind, false),
+            // Dipilih user walau berlabel sedang dipakai.
+            art(paths[2], kind, true),
+            art(paths[3], kind, false),
+        ];
+        let now = [
+            art(paths[0], kind, false),
+            art(paths[1], kind, true),
+            art(paths[2], kind, true),
+        ];
+        let rejected: Vec<_> = newly_unsafe(&chosen, &now)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(rejected, [paths[1], paths[3]]);
+    }
+
+    #[test]
+    fn recheck_drops_a_folder_that_is_no_longer_an_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        write(dir.path().join("Cargo.toml"), "").unwrap();
+        let chosen = [art(&target, ArtifactKind::CargoTarget, false)];
+        assert_eq!(recheck(Mode::Build, &chosen).len(), 1);
+        std::fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
+        assert!(recheck(Mode::Build, &chosen).is_empty());
+    }
+
+    #[test]
+    fn artifacts_default_to_permanent_and_files_to_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        write(dir.path().join("Cargo.toml"), "").unwrap();
+        let arts = vec![art(&target, ArtifactKind::CargoTarget, false)];
+        let Step::Ask(ask) = prepare_artifacts(Mode::Build, arts) else {
+            panic!("harus bertanya");
+        };
+        assert_eq!(ask.permanent, Some(true));
+        let file = dir.path().join("Cargo.toml");
+        let chosen = Chosen {
+            path: file,
+            size: 0,
+            stamp: None,
+            group: 0,
+        };
+        let Step::Ask(ask) = prepare_files(vec![chosen], Vec::new()) else {
+            panic!("harus bertanya");
+        };
+        assert_eq!(ask.permanent, Some(false));
+        assert!(ask.note.contains("belum tentu bebas"));
+    }
+
+    #[test]
+    fn changed_or_replaced_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let [same, changed, folder, growing] =
+            ["same", "changed", "folder", "growing"].map(|name| dir.path().join(name));
+        for path in [&same, &changed, &growing] {
+            write(path, "x").unwrap();
+        }
+        std::fs::create_dir(&folder).unwrap();
+        let stamps = [&same, &changed].map(|p| (p.clone(), stamp(p).unwrap()));
+        let guard = unchanged_guard(HashMap::from(stamps));
+        write(&changed, "lebih panjang").unwrap();
+        // Tanpa catatan (mode File Besar), log yang terus tumbuh boleh dihapus.
+        write(&growing, "lebih panjang").unwrap();
+        let rejected = guard(&[same, changed.clone(), folder.clone(), growing]);
+        let rejected: Vec<_> = rejected.into_iter().map(|(p, _)| p).collect();
+        assert_eq!(rejected, [changed, folder]);
+    }
+
+    #[test]
+    fn no_visible_opener_is_not_reported_as_unused() {
+        assert_eq!(openers_cell(&[]).0, "—");
+        assert_eq!(openers_cell(&[(12, "tail".into())]).0, "tail (12)");
+        let two = [(12, "tail".into()), (13, "node".into())];
+        assert_eq!(openers_cell(&two).0, "tail (12) +1");
+    }
+
+    #[test]
+    fn reads_folder_and_size_input() {
+        let home = Some(Path::new("/home/saya"));
+        assert_eq!(
+            expand(" ~/Downloads ", home),
+            Path::new("/home/saya/Downloads")
+        );
+        assert_eq!(expand("~", home), Path::new("/home/saya"));
+        assert_eq!(expand("~lain/x", home), Path::new("~lain/x"));
+        assert_eq!(parse_mb("2 GB"), Some(2048.0));
+        assert_eq!(parse_mb("1,5gb"), Some(1536.0));
+        assert_eq!(parse_mb("700"), Some(700.0));
+        assert_eq!(parse_mb("x"), None);
+    }
+
+    #[test]
+    fn every_mode_draws_with_and_without_results() {
+        let ctx = egui::Context::default();
+        let mut tab = Files::new(&ctx);
+        let (_dir, page) = dupes();
+        let file = Item::file("/r/.a.mp4".into(), 5, Path::new("/r"));
+        let shared = art(Path::new("/r/cache"), ArtifactKind::GlobalCache, true);
+        for (mode, ..) in Mode::ALL {
+            tab.mode = mode;
+            for filled in [false, true] {
+                if filled {
+                    *tab.page(mode) = match mode {
+                        Mode::Dupes => dupe_page(page.dupes.clone(), Path::new("/")),
+                        Mode::Big | Mode::Old => Page {
+                            items: vec![file.clone()],
+                            ..Default::default()
+                        },
+                        _ => artifact_page(vec![shared.clone()], None),
+                    };
+                    tab.page(mode).scanned = true;
+                }
+                for _ in 0..3 {
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            assert!(tab.show(ui).is_none());
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_badge_has_a_glyph() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let font = egui::FontId::proportional(11.0);
+            assert!(ctx.fonts(|f| f.has_glyph(&font, '👁')));
+        });
+    }
+}

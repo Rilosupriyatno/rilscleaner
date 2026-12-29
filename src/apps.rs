@@ -8,7 +8,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, bail};
 
 use crate::procs::ProcInfo;
 use crate::safety::{is_protected_path, normalize};
@@ -1073,6 +1077,90 @@ pub fn removable_paths(app: &InstalledApp, leftovers: &[PathBuf]) -> Vec<PathBuf
         .filter(|p| is_protected_path(p).is_none() && seen.insert(normalize(p)))
         .cloned()
         .collect()
+}
+
+/// Jalankan uninstaller resmi `app` dan tunggu sampai selesai atau
+/// `stop_waiting` diset; uninstaller-nya sendiri tidak pernah dimatikan.
+///
+/// Sebagian uninstaller bekerja lewat proses lain, jadi `Ok` belum tentu berarti
+/// aplikasinya sudah hilang.
+pub fn run_uninstaller(app: &InstalledApp, stop_waiting: &AtomicBool) -> anyhow::Result<()> {
+    let text = app.uninstaller.as_deref().unwrap_or_default();
+    let mut command = uninstall_process(text).context("perintah uninstaller tidak bisa dibaca")?;
+    crate::util::hide_console(&mut command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("uninstaller tidak bisa dijalankan")?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("uninstaller gagal atau dibatalkan ({status})");
+            }
+            return Ok(());
+        }
+        if stop_waiting.load(Ordering::Relaxed) {
+            // Tetap ditunggu di thread lain agar tidak menjadi zombie.
+            std::thread::spawn(move || child.wait());
+            bail!("uninstaller belum selesai");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Lewat PowerShell karena `Start-Process` memunculkan UAC bila perlu dan ikut
+/// menunggu proses turunan. Perintahnya dikirim lewat environment, jadi isinya
+/// tidak pernah dibaca sebagai skrip.
+#[cfg(windows)]
+fn uninstall_process(text: &str) -> Option<Command> {
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+        $a=@{FilePath=[Environment]::ExpandEnvironmentVariables($env:RILSCLEANER_PROGRAM); \
+        Wait=$true; PassThru=$true}; \
+        if ($env:RILSCLEANER_ARGS) { \
+        $a.ArgumentList=[Environment]::ExpandEnvironmentVariables($env:RILSCLEANER_ARGS) }; \
+        $p=Start-Process @a; exit $p.ExitCode";
+    let (program, args) = split_uninstaller(text)?;
+    let powershell = crate::remove::powershell_path(std::env::var("SystemRoot").ok());
+    let mut command = Command::new(powershell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("RILSCLEANER_PROGRAM", program)
+        .env("RILSCLEANER_ARGS", args);
+    Some(command)
+}
+
+/// Perintah dari `parse_flatpak` dan `parse_snap`.
+#[cfg(not(windows))]
+fn uninstall_process(text: &str) -> Option<Command> {
+    let mut words = text.split_whitespace();
+    let program = words.next()?;
+    let mut command = Command::new(program);
+    command.args(words);
+    if program == "flatpak" {
+        // Tidak ada terminal untuk menjawab pertanyaannya.
+        command.arg("--noninteractive");
+    }
+    Some(command)
+}
+
+/// Program dan argumen dari `UninstallString`.
+#[cfg(any(windows, test))]
+fn split_uninstaller(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let program = windows_program(text).or_else(|| text.split_whitespace().next())?;
+    let quote = usize::from(text.starts_with('"'));
+    let rest = &text[quote + program.len()..];
+    let mut args = rest.strip_prefix('"').unwrap_or(rest).trim().to_string();
+    let is_msi = windows_parts(program).last().is_some_and(|name| {
+        name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")
+    });
+    // "/I{GUID}" membuka dialog ubah/perbaiki, bukan mencopot.
+    if is_msi && args.get(..2).is_some_and(|a| a.eq_ignore_ascii_case("/i")) {
+        args.replace_range(..2, "/X");
+    }
+    (!program.is_empty()).then(|| (program.to_string(), args))
 }
 
 /// Buang lokasi tebakan yang sama dengan, atau memuat, lokasi tercatat aplikasi
@@ -2316,5 +2404,45 @@ mod tests {
         let apps = list_apps();
         assert!(apps.iter().all(|a| a.size == 0));
         assert!(leftover_roots().iter().all(|r| r.is_absolute()));
+    }
+
+    #[test]
+    fn splits_uninstall_commands() {
+        for (text, program, args) in [
+            (
+                r#""C:\Program Files\Foo\unins000.exe" /SILENT"#,
+                r"C:\Program Files\Foo\unins000.exe",
+                "/SILENT",
+            ),
+            (
+                r"C:\Program Files\Foo Bar\uninstall.exe _?=C:\Foo",
+                r"C:\Program Files\Foo Bar\uninstall.exe",
+                r"_?=C:\Foo",
+            ),
+            ("MsiExec.exe /I{12-AB}", "MsiExec.exe", "/X{12-AB}"),
+            ("MsiExec.exe /X{12-AB}", "MsiExec.exe", "/X{12-AB}"),
+            ("foo", "foo", ""),
+        ] {
+            let split = split_uninstaller(text).unwrap();
+            assert_eq!(split, (program.to_string(), args.to_string()));
+        }
+        assert_eq!(split_uninstaller("  "), None);
+        assert_eq!(split_uninstaller("\"\""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstaller_reports_failure_and_can_stop_waiting() {
+        let run = |command: &str, stop: bool| {
+            let app = InstalledApp {
+                uninstaller: Some(command.into()),
+                ..Default::default()
+            };
+            run_uninstaller(&app, &AtomicBool::new(stop)).map_err(|e| e.to_string())
+        };
+        assert_eq!(run("true", false), Ok(()));
+        assert!(run("false", false).unwrap_err().contains("gagal"));
+        assert!(run("sleep 2", true).unwrap_err().contains("belum selesai"));
+        assert!(run("", false).is_err());
     }
 }

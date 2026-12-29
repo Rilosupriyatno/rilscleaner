@@ -1,7 +1,8 @@
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Batas tunggu alat bawaan sistem yang normalnya selesai seketika.
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -20,6 +21,81 @@ pub fn human_size(bytes: u64) -> String {
         unit += 1;
     }
     format!("{size:.1} {}", units[unit])
+}
+
+/// Tanggal seperti `"29 Des 2026"`, menurut zona waktu komputer ini (di
+/// Windows: UTC).
+pub fn human_date(time: SystemTime) -> String {
+    let secs = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as i64,
+        Err(before) => -(before.duration().as_secs() as i64),
+    };
+    date_text(secs + utc_offset(secs))
+}
+
+#[cfg(unix)]
+fn utc_offset(secs: i64) -> i64 {
+    // SAFETY: `tm` hanya berisi angka dan pointer yang boleh nol, dan kedua
+    // pointer yang dikirim berlaku selama panggilan.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff
+    }
+}
+
+#[cfg(not(unix))]
+fn utc_offset(_secs: i64) -> i64 {
+    0
+}
+
+/// Tanggal Gregorian dari detik Unix (algoritma `civil_from_days` Hinnant).
+fn date_text(secs: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+    ];
+    // Hari sejak 1 Maret 0000, supaya hari kabisat jatuh di akhir tahun.
+    let days = secs.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let year = year_of_era + era * 400 + i64::from(month >= 10);
+    format!("{day} {} {year}", MONTHS[((month + 2) % 12) as usize])
+}
+
+/// Tampilkan `path` di pengelola file sistem.
+pub(crate) fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg("-R").arg(path);
+        Some(command)
+    };
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        // Explorer membaca argumennya sendiri; kutip biasa di sekeliling
+        // seluruh argumen tidak dikenalinya.
+        let mut command = Command::new("explorer.exe");
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+        Some(command)
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let command = path.parent().map(|dir| {
+        let mut command = Command::new("xdg-open");
+        command.arg(dir);
+        command
+    });
+    if let Some(mut command) = command {
+        // Ditunggu di thread lain agar tidak menjadi zombie.
+        std::thread::spawn(move || command.status());
+    }
 }
 
 /// Keluaran perintah tanpa shell, atau `None` bila tidak ada, gagal, atau
@@ -97,6 +173,21 @@ mod tests {
         assert_eq!(human_size(1024), "1.0 KB");
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn dates_follow_the_calendar() {
+        const DAY: i64 = 86_400;
+        for (secs, text) in [
+            (0, "1 Jan 1970"),
+            (-1, "31 Des 1969"),
+            (951_782_400, "29 Feb 2000"),
+            (951_782_400 + DAY, "1 Mar 2000"),
+            (1_798_502_400, "29 Des 2026"),
+            (1_798_502_400 + 3 * DAY, "1 Jan 2027"),
+        ] {
+            assert_eq!(date_text(secs), text);
+        }
     }
 
     #[test]

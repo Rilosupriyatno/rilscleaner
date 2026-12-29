@@ -1,7 +1,12 @@
 //! Jendela utama: tema, sidebar, dialog konfirmasi, dan toast. Semua logika ada
 //! di modul inti; kerja lambat selalu di thread latar.
 
+mod files;
+mod flow;
+mod list;
 mod monitor;
+mod send;
+mod uninstall;
 
 use eframe::egui::{self, Color32, Rect, Rounding, Stroke, pos2, vec2};
 use std::time::{Duration, Instant};
@@ -48,6 +53,58 @@ pub(crate) fn gradient_rect(painter: &egui::Painter, rect: Rect, radius: f32, op
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Kotak dialog di tengah layar, di atas lapisan gelap yang menahan klik dan
+/// gulir ke jendela di bawahnya.
+pub(crate) fn modal<R>(
+    ctx: &egui::Context,
+    id: &'static str,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id, "backdrop")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_rect(screen, egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+        });
+    egui::Area::new(id.into())
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .rounding(RADIUS * 1.5)
+                .inner_margin(22.0)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    contents(ui)
+                })
+                .inner
+        })
+        .inner
+}
+
+/// Kotak centang bersudut; sudut bawaan tema membuatnya tampak seperti radio.
+pub(crate) fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for style in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            style.rounding = 4.0.into();
+            style.bg_stroke = Stroke::new(1.5_f32, DIM);
+        }
+        ui.checkbox(checked, text)
+    })
+    .inner
+}
+
 /// Dialog konfirmasi bersama untuk semua aksi paksa.
 pub struct Confirm {
     pub title: String,
@@ -55,8 +112,8 @@ pub struct Confirm {
     pub note: String,
     /// Yang akan dihentikan atau dihapus, satu per baris.
     pub lines: Vec<String>,
-    /// Tampilkan pilihan "Hapus permanen" (awalnya tidak dicentang).
-    pub permanent_toggle: bool,
+    /// Nilai awal pilihan "Hapus permanen"; `None` bila tidak ditampilkan.
+    pub permanent: Option<bool>,
     pub ok_label: String,
     /// Dipanggil sekali di thread UI saat user setuju, dengan isi pilihan
     /// "Hapus permanen". Kerja lambat harus dipindah ke thread latar.
@@ -73,8 +130,8 @@ struct OpenConfirm {
 impl OpenConfirm {
     fn new(confirm: Confirm) -> Self {
         OpenConfirm {
+            permanent: confirm.permanent.unwrap_or(false),
             confirm,
-            permanent: false,
             focused: false,
         }
     }
@@ -91,32 +148,10 @@ impl OpenConfirm {
         let mut answer = ctx
             .input(|i| i.key_pressed(egui::Key::Escape))
             .then_some(Answer::Cancel);
-        let screen = ctx.screen_rect();
-        // Lapisan gelap juga menahan klik dan gulir ke jendela di bawahnya.
-        egui::Area::new("confirm_backdrop".into())
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.allocate_rect(screen, egui::Sense::click_and_drag());
-                ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-            });
-        egui::Area::new("confirm".into())
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .rounding(RADIUS * 1.5)
-                    .inner_margin(22.0)
-                    .show(ui, |ui| {
-                        ui.set_width(480.0);
-                        if let Some(a) = self.contents(ui, screen.height()) {
-                            answer = Some(a);
-                        }
-                    });
-            });
+        let height = ctx.screen_rect().height();
+        if let Some(a) = modal(ctx, "confirm", 480.0, |ui| self.contents(ui, height)) {
+            answer = Some(a);
+        }
         answer
     }
 
@@ -144,9 +179,10 @@ impl OpenConfirm {
                         }
                     });
             });
-        if c.permanent_toggle {
+        if c.permanent.is_some() {
             ui.add_space(6.0);
-            ui.checkbox(
+            checkbox(
+                ui,
                 &mut self.permanent,
                 "Hapus permanen (tidak bisa dikembalikan)",
             );
@@ -274,6 +310,8 @@ enum Tab {
 
 struct App {
     tab: Tab,
+    uninstaller: uninstall::Uninstaller,
+    files: files::Files,
     monitor: monitor::Monitor,
     confirm: Option<OpenConfirm>,
     toasts: Toasts,
@@ -283,6 +321,8 @@ impl App {
     fn new(ctx: &egui::Context) -> Self {
         App {
             tab: Tab::Monitor,
+            uninstaller: uninstall::Uninstaller::new(ctx),
+            files: files::Files::new(ctx),
             monitor: monitor::Monitor::new(ctx),
             confirm: None,
             toasts: Toasts::default(),
@@ -361,17 +401,13 @@ fn tab_button(ui: &mut egui::Ui, icon: &str, name: &str, active: bool) -> bool {
         .clicked()
 }
 
-fn coming_soon(ui: &mut egui::Ui, name: &str) {
-    ui.centered_and_justified(|ui| {
-        ui.label(egui::RichText::new(format!("{name} belum tersedia di versi ini.")).color(DIM));
-    });
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.toasts.extend(self.monitor.poll());
+        self.toasts.extend(self.uninstaller.poll());
+        self.toasts.extend(self.files.poll());
 
-        let modal = self.confirm.is_some();
+        let modal = self.confirm.is_some() || self.files.dialog_open();
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_WIDTH)
             .resizable(false)
@@ -396,8 +432,8 @@ impl eframe::App for App {
                     ui.disable();
                 }
                 match self.tab {
-                    Tab::Uninstall => coming_soon(ui, "Uninstaller"),
-                    Tab::Files => coming_soon(ui, "File Besar"),
+                    Tab::Uninstall => request = self.uninstaller.show(ui, self.monitor.procs()),
+                    Tab::Files => request = self.files.show(ui),
                     Tab::Monitor => request = self.monitor.show(ui),
                 }
             });
@@ -410,7 +446,14 @@ impl eframe::App for App {
         {
             (open.confirm.on_ok)(open.permanent);
         }
+        if self.confirm.is_none() {
+            self.files.show_dialog(ctx);
+        }
         self.toasts.show(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.files.shutdown();
     }
 }
 
@@ -513,7 +556,7 @@ mod tests {
             title: "Hentikan?".into(),
             note: String::new(),
             lines: vec!["node".into()],
-            permanent_toggle: true,
+            permanent: Some(false),
             ok_label: "Hentikan".into(),
             on_ok: Box::new(move |permanent| called.set(Some(permanent))),
         })

@@ -256,6 +256,46 @@ pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
     }
 }
 
+/// Tandai artefak yang foldernya atau file terbarunya sedang dibuka proses.
+///
+/// Hanya sebagian isi yang diperiksa, dan pembuka milik user lain bisa tidak
+/// terlihat, jadi tanpa tanda bukan berarti tidak dipakai.
+pub fn mark_opened(arts: &mut [Artifact]) {
+    const MAX_TOTAL: usize = 4000;
+    const MAX_EACH: usize = 100;
+    let each = (MAX_TOTAL / arts.len().max(1)).clamp(1, MAX_EACH);
+    let probes: Vec<Vec<PathBuf>> = arts
+        .iter()
+        .map(|art| {
+            if art.in_use {
+                Vec::new()
+            } else {
+                newest_files(&art.path, each)
+            }
+        })
+        .collect();
+    let opened = crate::files::openers(&probes.concat());
+    for (art, probes) in arts.iter_mut().zip(probes) {
+        art.in_use |= probes.iter().any(|path| opened.contains_key(path));
+    }
+}
+
+/// `dir` sendiri dan `count` file di dalamnya yang terakhir diubah.
+fn newest_files(dir: &Path, count: usize) -> Vec<PathBuf> {
+    let mut files: Vec<(SystemTime, PathBuf)> = WalkDir::new(dir)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.into_path())))
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    std::iter::once(dir.to_path_buf())
+        .chain(files.into_iter().take(count).map(|(_, path)| path))
+        .collect()
+}
+
 /// Program yang memakai cache global `path` dari [`global_caches`].
 fn cache_tools(path: &Path) -> &'static [&'static str] {
     if path.ends_with(".cargo/registry") {
@@ -1005,5 +1045,39 @@ mod tests {
         for art in agent_leftovers() {
             assert!(!art.kind.label().is_empty());
         }
+    }
+
+    #[test]
+    fn open_file_inside_marks_only_its_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arts: Vec<Artifact> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::create_dir_all(path.join("dalam")).unwrap();
+                std::fs::write(path.join("dalam/log.txt"), "isi").unwrap();
+                measure(path.clone(), ArtifactKind::AgentScratch, path).unwrap()
+            })
+            .collect();
+        let _open = std::fs::File::open(arts[1].path.join("dalam/log.txt")).unwrap();
+        mark_opened(&mut arts);
+        assert_eq!([arts[0].in_use, arts[1].in_use], [false, true]);
+    }
+
+    #[test]
+    fn newest_files_are_probed_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, age) in [("lama", 500), ("baru", 5), ("tengah", 50)] {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        let probes = newest_files(dir.path(), 2);
+        let expected = [
+            dir.path().to_path_buf(),
+            dir.path().join("baru"),
+            dir.path().join("tengah"),
+        ];
+        assert_eq!(probes, expected);
     }
 }

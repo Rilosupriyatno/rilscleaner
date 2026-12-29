@@ -96,10 +96,12 @@ fn check_file(path: &Path) -> anyhow::Result<()> {
 
 fn send_with(bin: &Path, path: &Path, peer: &Peer, cancel: &AtomicBool) -> anyhow::Result<()> {
     check_file(path)?;
-    let host = [&peer.dns_name, &peer.name]
-        .into_iter()
-        .find(|name| !name.is_empty())
-        .context("perangkat tujuan tidak punya nama")?;
+    // HostName tidak unik di tailnet, jadi tidak pernah dipakai sebagai cadangan:
+    // file bisa sampai ke perangkat lain.
+    let host = &peer.dns_name;
+    if host.is_empty() {
+        bail!("perangkat tujuan tidak punya nama DNS di tailnet");
+    }
     if cancel.load(Ordering::Relaxed) {
         bail!("dibatalkan");
     }
@@ -310,18 +312,22 @@ mod tests {
             r#"printf '[%s]' "$@" >&2; exit 1"#,
             "echo [%~1][%~2][%~3][%~4][%~5] 1>&2\r\nexit /b 1",
         );
-        for (peer, target) in [
-            (
-                peer("kantor", "kantor.contoh.ts.net"),
-                "kantor.contoh.ts.net:",
-            ),
-            (peer("kantor", ""), "kantor:"),
-        ] {
-            let error = send_with(&bin, &file, &peer, &AtomicBool::new(false)).unwrap_err();
-            let argv = format!("[file][cp][--][{}][{target}]", file.display());
-            let text = error.to_string();
-            assert!(text.ends_with(&argv), "{text}");
-        }
+        let peer = peer("kantor", "kantor.contoh.ts.net");
+        let error = send_with(&bin, &file, &peer, &AtomicBool::new(false)).unwrap_err();
+        let argv = format!("[file][cp][--][{}][kantor.contoh.ts.net:]", file.display());
+        let text = error.to_string();
+        assert!(text.ends_with(&argv), "{text}");
+    }
+
+    /// Dua perangkat bisa punya HostName yang sama.
+    #[test]
+    fn send_refuses_peer_without_dns_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = sample_file(dir.path());
+        let bin = dir.path().join("tidak-ada");
+        let error =
+            send_with(&bin, &file, &peer("kantor", ""), &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("nama DNS"), "{error}");
     }
 
     #[test]
@@ -329,7 +335,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = sample_file(dir.path());
         let bin = fake_bin(dir.path(), "exit 0", "exit /b 0");
-        send_with(&bin, &file, &peer("a", ""), &AtomicBool::new(false)).unwrap();
+        send_with(&bin, &file, &peer("a", "a.ts.net"), &AtomicBool::new(false)).unwrap();
     }
 
     /// Lebih besar dari buffer pipe; ujungnya tetap terbaca.
@@ -340,7 +346,8 @@ mod tests {
         let file = sample_file(dir.path());
         let script = "head -c 1000000 /dev/zero >&2; echo >&2; echo gagal >&2; exit 1";
         let bin = fake_bin(dir.path(), script, "");
-        let error = send_with(&bin, &file, &peer("a", ""), &AtomicBool::new(false)).unwrap_err();
+        let error =
+            send_with(&bin, &file, &peer("a", "a.ts.net"), &AtomicBool::new(false)).unwrap_err();
         assert!(error.to_string().ends_with("\ngagal"));
     }
 
@@ -375,7 +382,7 @@ mod tests {
                 cancel.store(true, Ordering::Relaxed);
                 Instant::now()
             });
-            let result = send_with(&bin, &file, &peer("a", ""), &cancel);
+            let result = send_with(&bin, &file, &peer("a", "a.ts.net"), &cancel);
             (result, canceller.join().unwrap().elapsed())
         });
         assert_eq!(result.unwrap_err().to_string(), "dibatalkan");
@@ -405,7 +412,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = sample_file(dir.path());
         let bin = dir.path().join("tidak-ada");
-        let error = send_with(&bin, &file, &peer("a", ""), &AtomicBool::new(true)).unwrap_err();
+        let error =
+            send_with(&bin, &file, &peer("a", "a.ts.net"), &AtomicBool::new(true)).unwrap_err();
         assert_eq!(error.to_string(), "dibatalkan");
     }
 }

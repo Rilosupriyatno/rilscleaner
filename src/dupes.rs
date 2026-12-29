@@ -276,6 +276,64 @@ pub fn validate_selection(groups: &[DupeGroup], selected: &HashSet<PathBuf>) -> 
     Ok(())
 }
 
+/// Pemeriksaan terakhir tepat sebelum menghapus: salinan di `selected` yang
+/// tidak boleh dihapus, beserta alasannya. Isi salinan yang dihapus dan yang
+/// disimpan dibaca ulang, jadi panggil dari thread latar.
+pub fn unsafe_deletions(
+    groups: &[DupeGroup],
+    selected: &HashSet<PathBuf>,
+) -> Vec<(PathBuf, String)> {
+    let all = |reason: &str| {
+        let reject = |path: &PathBuf| (path.clone(), reason.to_string());
+        selected.iter().map(reject).collect::<Vec<_>>()
+    };
+    if let Err(reason) = validate_selection(groups, selected) {
+        return all(&reason);
+    }
+    let known: HashSet<&PathBuf> = groups.iter().flat_map(|group| &group.files).collect();
+    let mut rejected: Vec<_> = selected
+        .iter()
+        .filter(|path| !known.contains(path))
+        .map(|path| (path.clone(), "bukan bagian dari duplikat".to_string()))
+        .collect();
+    for group in groups {
+        let (chosen, kept): (Vec<&PathBuf>, Vec<&PathBuf>) = group
+            .files
+            .iter()
+            .partition(|file| selected.contains(*file));
+        if chosen.is_empty() {
+            continue;
+        }
+        let kept_is_intact = kept.iter().any(|file| still_matches(file, group));
+        for path in chosen {
+            let reason = if !kept_is_intact {
+                "salinan yang disimpan sudah hilang atau berubah"
+            } else if !still_matches(path, group) {
+                "isinya berubah sejak dipindai"
+            } else {
+                continue;
+            };
+            rejected.push((path.clone(), reason.to_string()));
+        }
+    }
+    rejected
+}
+
+/// `path` masih file biasa dengan isi yang sama seperti saat dipindai.
+fn still_matches(path: &Path, group: &DupeGroup) -> bool {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let file = Candidate {
+        path: path.to_path_buf(),
+        size: group.size,
+        modified: None,
+    };
+    let mut buffer = vec![0; PREFIX_BYTES];
+    hash_file(&file, u64::MAX, &mut buffer, &AtomicBool::new(false))
+        .is_some_and(|hash| hash.to_hex().as_str() == group.hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +614,53 @@ mod tests {
         let groups = [group(&["a/1", "a/2", "a/3"]), group(&["b/1", "b/2"])];
         assert!(validate_selection(&groups, &select(&["a/1", "a/3", "lain"])).is_ok());
         assert!(validate_selection(&groups, &HashSet::new()).is_ok());
+    }
+
+    /// Tiga salinan berisi sama yang sudah dipindai.
+    fn scanned_copies() -> (tempfile::TempDir, Vec<DupeGroup>) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.path().join(name), vec![7; PREFIX_BYTES + 10]).unwrap();
+        }
+        let groups = find_duplicates(dir.path(), 1, &AtomicBool::new(false), &|_| {});
+        assert_eq!(groups[0].files.len(), 3);
+        (dir, groups)
+    }
+
+    #[test]
+    fn last_check_accepts_intact_copies() {
+        let (_dir, groups) = scanned_copies();
+        let selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
+        assert_eq!(unsafe_deletions(&groups, &selected), []);
+    }
+
+    #[test]
+    fn last_check_requires_an_unchanged_kept_copy() {
+        for change in [
+            |kept: &Path| std::fs::remove_file(kept).unwrap(),
+            // Panjangnya sama, jadi hanya isinya yang membedakan.
+            |kept: &Path| std::fs::write(kept, vec![8; PREFIX_BYTES + 10]).unwrap(),
+        ] {
+            let (_dir, groups) = scanned_copies();
+            change(&groups[0].files[0]);
+            let selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
+            assert_eq!(unsafe_deletions(&groups, &selected).len(), 2);
+        }
+    }
+
+    #[test]
+    fn last_check_keeps_a_selected_copy_that_changed() {
+        let (dir, groups) = scanned_copies();
+        let edited = groups[0].files[2].clone();
+        std::fs::write(&edited, "tulisan baru").unwrap();
+        let mut selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
+        let rejected = unsafe_deletions(&groups, &selected);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, edited);
+        // Semua terpilih, atau file yang tidak pernah dipindai.
+        selected.insert(groups[0].files[0].clone());
+        assert_eq!(unsafe_deletions(&groups, &selected).len(), 3);
+        let stranger = HashSet::from([dir.path().join("lain")]);
+        assert_eq!(unsafe_deletions(&groups, &stranger).len(), 1);
     }
 }

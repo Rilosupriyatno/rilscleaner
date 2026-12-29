@@ -173,16 +173,16 @@ fn label_rank(f: &ProcFlags) -> u8 {
 }
 
 /// PID plus waktu mulai: tetap menunjuk proses yang sama walau PID dipakai ulang.
-type Key = (u32, u64);
+pub(super) type Key = (u32, u64);
 
-fn key(p: &ProcInfo) -> Key {
+pub(super) fn key(p: &ProcInfo) -> Key {
     (p.pid, p.start_time)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    key: Key,
-    name: String,
+pub(super) struct Target {
+    pub key: Key,
+    pub name: String,
 }
 
 enum KillMessage {
@@ -314,7 +314,7 @@ fn failure_text(target: &Target, reason: &str) -> String {
     text
 }
 
-fn result_toasts(results: &[(Target, KillOutcome)]) -> Vec<Toast> {
+pub(super) fn result_toasts(results: &[(Target, KillOutcome)]) -> Vec<Toast> {
     let mut toasts = Vec::new();
     let mut summary = |kind, wanted: &[KillOutcome], what: &str| {
         let hits: Vec<_> = results.iter().filter(|r| wanted.contains(&r.1)).collect();
@@ -363,7 +363,7 @@ fn result_toasts(results: &[(Target, KillOutcome)]) -> Vec<Toast> {
 
 /// Memblokir sampai semua target selesai. Setiap target selalu punya hasil,
 /// juga bila `kill` panik.
-fn kill_all(
+pub(super) fn kill_all(
     targets: Vec<Target>,
     kill: impl Fn(u32, u64) -> KillOutcome + Sync,
 ) -> Vec<(Target, KillOutcome)> {
@@ -413,7 +413,7 @@ fn sample_loop(tx: &SyncSender<Snapshot>, ctx: &egui::Context) {
 }
 
 /// Bangunkan UI saat thread sampel berakhir, supaya kegagalannya terlihat.
-struct RepaintOnDrop(egui::Context);
+pub(super) struct RepaintOnDrop(pub egui::Context);
 
 impl Drop for RepaintOnDrop {
     fn drop(&mut self) {
@@ -531,6 +531,11 @@ impl Monitor {
         toasts
     }
 
+    /// Proses dari sampel terakhir; kosong sebelum sampel pertama.
+    pub fn procs(&self) -> &[ProcInfo] {
+        self.snapshot.as_ref().map_or(&[], |s| &s.procs)
+    }
+
     /// Mengembalikan dialog yang harus dibuka, bila user meminta penghentian.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Confirm> {
         ui.horizontal(|ui| {
@@ -605,7 +610,7 @@ impl Monitor {
                 human_size(total)
             ),
             lines: procs.iter().map(|p| describe(p)).collect(),
-            permanent_toggle: false,
+            permanent: None,
             ok_label: "Hentikan Paksa".into(),
             on_ok: Box::new(move |_| {
                 let _ = tx.send(KillMessage::Started(
@@ -662,7 +667,10 @@ impl Monitor {
             for (filter, name, help) in Filter::ALL {
                 let count = procs.iter().filter(|p| filter.matches(&p.flags)).count();
                 let active = self.view.filter == filter;
-                if chip(ui, name, count, active).on_hover_text(help).clicked() {
+                if chip(ui, name, Some(count), active)
+                    .on_hover_text(help)
+                    .clicked()
+                {
                     self.view.filter = filter;
                     changed = true;
                 }
@@ -831,7 +839,12 @@ fn sparkline(painter: &egui::Painter, rect: Rect, history: &History) {
     painter.add(egui::Shape::mesh(fill));
 }
 
-fn chip(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> egui::Response {
+pub(super) fn chip(
+    ui: &mut egui::Ui,
+    name: &str,
+    count: Option<usize>,
+    active: bool,
+) -> egui::Response {
     let font = FontId::proportional(13.0);
     let (name_color, count_color) = if active {
         (Color32::WHITE, Color32::WHITE)
@@ -840,8 +853,9 @@ fn chip(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> egui::Resp
     };
     let painter = ui.painter();
     let label = painter.layout_no_wrap(name.into(), font.clone(), name_color);
-    let count = painter.layout_no_wrap(count.to_string(), font, count_color);
-    let size = vec2(label.size().x + count.size().x + 30.0, 30.0);
+    let count = count.map(|n| painter.layout_no_wrap(n.to_string(), font, count_color));
+    let count_width = count.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+    let size = vec2(label.size().x + count_width + 24.0, 30.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, name)
@@ -854,9 +868,11 @@ fn chip(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> egui::Resp
         painter.rect_filled(rect, 15.0, if hot { BORDER } else { RAISED });
     }
     let y = |galley: &egui::Galley| rect.center().y - galley.size().y / 2.0;
-    let count_x = rect.right() - 12.0 - count.size().x;
     painter.galley(pos2(rect.left() + 12.0, y(&label)), label, TEXT);
-    painter.galley(pos2(count_x, y(&count)), count, DIM);
+    if let Some(count) = count {
+        let x = rect.right() - 12.0 - count.size().x;
+        painter.galley(pos2(x, y(&count)), count, DIM);
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -935,7 +951,12 @@ fn header_cell(ui: &egui::Ui, cell: Rect, column: Column, title: &str, view: &Vi
         .clicked()
 }
 
-fn truncated(text: &str, size: f32, color: Color32, width: f32) -> egui::text::LayoutJob {
+pub(super) fn truncated(
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> egui::text::LayoutJob {
     let mut job =
         egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
