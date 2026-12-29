@@ -1,7 +1,7 @@
 //! Mendeteksi artefak build yang bisa dibuat ulang dan sisa kerja AI agent.
 //! Modul ini hanya melaporkan; penghapusan tetap lewat `remove`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,14 +9,12 @@ use std::time::{Duration, SystemTime};
 
 use walkdir::WalkDir;
 
-use crate::procs::ProcInfo;
-use crate::remove::path_size;
+use crate::procs::{ProcInfo, names};
+use crate::remove::size_and_newest_change;
 use crate::safety::{is_protected_path, normalize, resolve};
 
 /// Sisa agent yang diubah kurang dari ini dianggap masih dipakai.
 const RECENT: Duration = Duration::from_secs(60 * 60);
-/// Batas entri yang diperiksa saat mencari waktu ubah terbaru.
-const MAX_TIME_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtifactKind {
@@ -101,6 +99,16 @@ fn is_real_dir(path: &Path) -> bool {
 /// menerima jumlah entri yang sudah diperiksa. Bila dibatalkan, hasilnya
 /// adalah yang selesai diukur sampai saat itu.
 pub fn find_artifacts(root: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Vec<Artifact> {
+    find_artifacts_in(root, dirs::home_dir().as_deref(), cancel, progress)
+}
+
+fn find_artifacts_in(
+    root: &Path,
+    home: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+) -> Vec<Artifact> {
+    let home = home.and_then(resolve);
     let mut found = Vec::new();
     let mut count = 0u64;
     // Path relatif selalu ditolak `is_protected_path`.
@@ -123,13 +131,13 @@ pub fn find_artifacts(root: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) 
         if !entry.file_type().is_dir() {
             continue;
         }
-        if let Some(kind) = classify_dir(entry.path()) {
+        if entry.depth() > 0 && holds_installed_software(entry.path(), home.as_deref()) {
+            walk.skip_current_dir();
+        } else if let Some(kind) = classify_dir(entry.path()) {
             walk.skip_current_dir();
             let path = entry.into_path();
             let project = path.parent().unwrap_or(&path).to_path_buf();
             found.extend(measure(path, kind, project));
-        } else if entry.depth() > 0 && holds_installed_software(entry.path()) {
-            walk.skip_current_dir();
         }
     }
     sort_by_size(&mut found);
@@ -138,21 +146,26 @@ pub fn find_artifacts(root: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) 
 
 /// Folder berisi program terpasang. `node_modules` atau `venv` di dalamnya
 /// bukan hasil build proyek user, jadi menghapusnya merusak program itu.
-fn holds_installed_software(dir: &Path) -> bool {
+/// `home` harus sudah lewat `resolve`.
+fn holds_installed_software(dir: &Path, home: Option<&Path>) -> bool {
     let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
         return false;
     };
     let name = name.to_string_lossy();
-    let in_hidden_dir = || {
-        let parent = parent.file_name().unwrap_or_default();
-        parent.to_string_lossy().starts_with('.')
-    };
+    // Mis. `~/.nvm`, `~/.bun`, `~/.claude/skills`, dan data aplikasi.
+    if (name.starts_with('.') || matches!(&*name, "Library" | "AppData"))
+        && home.is_some()
+        && resolve(parent).as_deref() == home
+    {
+        return true;
+    }
     match &*name {
         // Tanpa `package.json` di sebelahnya: paket global npm.
-        "node_modules" => true,
-        // Ekstensi editor, mis. `~/.vscode/extensions`.
-        "extensions" => in_hidden_dir(),
-        "Library" | "AppData" | ".local" => dirs::home_dir().is_some_and(|home| home == parent),
+        "node_modules" => !parent.join("package.json").is_file(),
+        // Ekstensi editor portabel, mis. `<data>/.vscode/extensions`.
+        "extensions" => parent
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.')),
         _ => name.ends_with(".app"),
     }
 }
@@ -162,25 +175,15 @@ fn measure(path: PathBuf, kind: ArtifactKind, project: PathBuf) -> Option<Artifa
     if is_protected_path(&path).is_some() {
         return None;
     }
+    let (size, last_used) = size_and_newest_change(&path);
     Some(Artifact {
-        size: path_size(&path),
-        last_used: newest_change(&path),
         path,
         kind,
         project,
+        size,
+        last_used,
         in_use: false,
     })
-}
-
-fn newest_change(dir: &Path) -> Option<SystemTime> {
-    WalkDir::new(dir)
-        .follow_links(false)
-        .follow_root_links(false)
-        .into_iter()
-        .take(MAX_TIME_ENTRIES)
-        .flatten()
-        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-        .max()
 }
 
 fn sort_by_size(arts: &mut [Artifact]) {
@@ -218,22 +221,53 @@ fn global_caches_in(home: &Path, cache: Option<&Path>) -> Vec<Artifact> {
     found
 }
 
-/// Tandai artefak yang proyeknya disebut di exe atau perintah sebuah proses.
-/// Tanda yang sudah ada tidak pernah dihapus.
+/// Tandai artefak yang proyeknya disebut di exe, perintah, atau folder kerja
+/// sebuah proses, dan cache global yang alatnya sedang berjalan. Tanda yang
+/// sudah ada tidak pernah dihapus.
 pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
     let running: Vec<String> = procs
         .iter()
-        .flat_map(|p| [p.exe.as_deref(), Some(Path::new(&p.cmd))])
+        .flat_map(|p| [p.exe.as_deref(), Some(Path::new(&p.cmd)), p.cwd.as_deref()])
         .flatten()
         .map(normalize)
         .collect();
+    let tools: HashSet<String> = procs
+        .iter()
+        .flat_map(names)
+        // "pip3.12" dan "python3" adalah pip dan python.
+        .map(|n| {
+            n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .to_string()
+        })
+        .collect();
     for art in arts.iter_mut().filter(|art| !art.in_use) {
+        if art.kind == ArtifactKind::GlobalCache
+            && cache_tools(&art.path).iter().any(|t| tools.contains(*t))
+        {
+            art.in_use = true;
+            continue;
+        }
         // Proses bisa memakai bentuk asli path, mis. `/private/tmp` untuk `/tmp`.
         let projects = [Some(art.project.clone()), resolve(&art.project)];
         art.in_use = projects.iter().flatten().any(|project| {
             let project = normalize(project);
             running.iter().any(|text| mentions(text, &project))
         });
+    }
+}
+
+/// Program yang memakai cache global `path` dari [`global_caches`].
+fn cache_tools(path: &Path) -> &'static [&'static str] {
+    if path.ends_with(".cargo/registry") {
+        &["cargo", "rustc"]
+    } else if path.ends_with("_cacache") {
+        &["npm", "node"]
+    } else if path.ends_with(".gradle/caches") {
+        &["gradle", "java"]
+    } else if path.ends_with("pip") || path.ends_with("pip/Cache") {
+        &["pip", "python"]
+    } else {
+        &[]
     }
 }
 
@@ -246,6 +280,10 @@ fn mentions(text: &str, path: &str) -> bool {
 }
 
 /// Scratchpad agent dan sisa test di folder sementara sistem.
+///
+/// `in_use` di sini hanya berdasarkan waktu ubah, sehingga agent yang diam lebih
+/// dari 60 menit tidak ditandai. Sebelum menghapus, pemanggil wajib menjalankan
+/// [`mark_in_use`] dan [`crate::files::openers`].
 pub fn agent_leftovers() -> Vec<Artifact> {
     let mut roots = vec![std::env::temp_dir()];
     if cfg!(unix) {
@@ -256,7 +294,8 @@ pub fn agent_leftovers() -> Vec<Artifact> {
 
 /// Seperti [`agent_leftovers`] untuk folder sementara tertentu; terbesar dulu.
 /// Yang diubah kurang dari 60 menit sebelum `now`, atau yang waktunya tidak
-/// diketahui, ditandai `in_use`.
+/// diketahui, ditandai `in_use`. Folder dari satu sesi agent berbagi waktu ubah
+/// terbaru di antara semuanya.
 pub fn agent_leftovers_in(tmp_roots: &[PathBuf], now: SystemTime) -> Vec<Artifact> {
     let mut seen = HashSet::new();
     let roots: Vec<(&PathBuf, PathBuf)> = tmp_roots
@@ -277,7 +316,13 @@ pub fn agent_leftovers_in(tmp_roots: &[PathBuf], now: SystemTime) -> Vec<Artifac
             found.extend(measure(path, kind, project));
         }
     }
+    let mut newest: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
+    for art in &found {
+        let time = newest.entry(art.project.clone()).or_default();
+        *time = (*time).max(art.last_used);
+    }
     for art in &mut found {
+        art.last_used = newest[&art.project];
         art.in_use = art
             .last_used
             .and_then(|time| now.duration_since(time).ok())
@@ -287,27 +332,19 @@ pub fn agent_leftovers_in(tmp_roots: &[PathBuf], now: SystemTime) -> Vec<Artifac
     found
 }
 
-/// Folder di bawah `root` yang namanya cocok, beserta proyek atau sesinya.
+/// Folder di bawah `root` yang namanya cocok, beserta sesinya; untuk sisa test,
+/// foldernya sendiri. Milik user lain dilewati.
 fn leftover_candidates(root: &Path) -> Vec<(PathBuf, ArtifactKind, PathBuf)> {
     let mut found = Vec::new();
-    for entry in subdirs(root) {
+    for entry in subdirs(root).filter(is_own) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Di Windows namanya hanya `claude`, tanpa nomor user.
-        if name == "claude" || name.starts_with("claude-") {
-            for group in subdirs(&path) {
-                // `s/<sesi>/scratchpad`, selain itu `<sesi>/tasks`.
-                let dirs = if group.file_name() == "s" {
-                    subdirs(&group.path())
-                        .map(|session| (session.path(), "scratchpad"))
-                        .collect()
-                } else {
-                    vec![(group.path(), "tasks")]
-                };
-                for (session, child) in dirs {
+        if is_agent_root_name(&name) {
+            for session in agent_sessions(&path) {
+                for child in ["scratchpad", "tasks"] {
                     let dir = session.join(child);
                     if is_real_dir(&dir) {
-                        found.push((dir, ArtifactKind::AgentScratch, session));
+                        found.push((dir, ArtifactKind::AgentScratch, session.clone()));
                     }
                 }
             }
@@ -318,10 +355,77 @@ fn leftover_candidates(root: &Path) -> Vec<(PathBuf, ArtifactKind, PathBuf)> {
     found
 }
 
+/// Folder sesi di `<akar>/<sesi>`, `<akar>/s/<sesi>`, atau
+/// `<akar>/<proyek>/<sesi>`.
+fn agent_sessions(agent_root: &Path) -> Vec<PathBuf> {
+    subdirs(agent_root)
+        .flat_map(|group| {
+            std::iter::once(group.path()).chain(subdirs(&group.path()).map(|s| s.path()))
+        })
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|n| is_session_id(&n.to_string_lossy()))
+        })
+        .collect()
+}
+
+/// `claude-<uid>`; di Windows `claude` saja.
+fn is_agent_root_name(name: &str) -> bool {
+    (cfg!(windows) && name == "claude") || name.strip_prefix("claude-").is_some_and(is_number)
+}
+
+/// Angka atau UUID. Wajib memuat angka agar kata seperti "facade" tidak cocok.
+fn is_session_id(name: &str) -> bool {
+    name.len() >= 8
+        && name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && name.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Hanya bentuk nama yang dibuat alat; `tmpl-project` bisa jadi kerja user.
 fn is_temp_test_name(name: &str) -> bool {
-    [".tmp", "tmp", "pytest-of-", "jest_", "cargo-test", "codex-"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    let alphanumeric = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(random) = name.strip_prefix(".tmp") {
+        // Crate tempfile.
+        random.len() == 6 && alphanumeric(random)
+    } else if let Some(random) = name.strip_prefix("tmp.") {
+        // `mktemp`.
+        random.len() >= 6 && alphanumeric(random)
+    } else if let Some(number) = name.strip_prefix("tmp-") {
+        is_number(number)
+    } else if let Some(random) = name.strip_prefix("tmp") {
+        // `mkdtemp` Python.
+        random.len() == 8
+            && random
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    } else {
+        ["pytest-of-", "jest_", "cargo-test", "codex-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+}
+
+/// `/tmp` dipakai bersama; folder user lain bukan urusan user ini.
+#[cfg(unix)]
+fn is_own(entry: &DirEntry) -> bool {
+    // SAFETY: geteuid tidak punya prasyarat dan tidak pernah gagal.
+    let uid = unsafe { libc::geteuid() };
+    entry.metadata().is_ok_and(|meta| owned_by(&meta, uid))
+}
+
+#[cfg(not(unix))]
+fn is_own(_entry: &DirEntry) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn owned_by(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == uid
 }
 
 /// Subfolder langsung `dir`, tanpa symlink; kosong bila tidak bisa dibaca.
@@ -482,14 +586,41 @@ mod tests {
         }
         assert_eq!(scan(tmp.path()), []);
 
-        let home = dirs::home_dir().unwrap();
-        for name in ["Library", "AppData", ".local"] {
-            assert!(holds_installed_software(&home.join(name)), "{name}");
-            assert!(!holds_installed_software(&tmp.path().join(name)), "{name}");
+        // Folder `extensions` milik proyek biasa tetap dicari.
+        let project = tmp.path().join("proyek/extensions/x");
+        touch(project.join("package.json"));
+        mkdir(project.join("node_modules"));
+        assert_eq!(paths(&scan(tmp.path())), [project.join("node_modules")]);
+    }
+
+    /// Alat terpasang di folder tersembunyi home tidak dicari, tetapi folder
+    /// tersembunyi di dalam proyek tetap dicari.
+    #[test]
+    fn hidden_and_app_data_folders_of_home_are_not_searched() {
+        let home = TempDir::new().unwrap();
+        let project = |dir: &str| {
+            touch(home.path().join(dir).join("package.json"));
+            mkdir(home.path().join(dir).join("node_modules"))
+        };
+        for dir in [
+            ".bun/install/global",
+            ".claude/skills/a",
+            ".agents/skills/a",
+            ".local/share/a",
+            "Library/Application Support/a",
+            "AppData/Local/a",
+        ] {
+            project(dir);
         }
-        assert!(!holds_installed_software(
-            &tmp.path().join("proyek/extensions")
-        ));
+        touch(home.path().join(".venv/pyvenv.cfg"));
+        let worktree = project("Dev/a/.claude/worktrees/b");
+        let library = project("Dev/a/Library");
+        let scan = |root: &Path| {
+            find_artifacts_in(root, Some(home.path()), &AtomicBool::new(false), &|_| {})
+        };
+        assert_eq!(paths(&scan(home.path())), [&*worktree, &*library]);
+        // Penulisan lain untuk home yang sama.
+        assert_eq!(scan(&home.path().canonicalize().unwrap()).len(), 2);
     }
 
     #[test]
@@ -548,6 +679,67 @@ mod tests {
         assert_eq!(in_use(&found), ["a", "c"]);
     }
 
+    /// Interpreter `.venv` sering symlink ke luar proyek dan perintahnya relatif,
+    /// jadi hanya folder kerjanya yang menunjuk ke proyek.
+    #[test]
+    fn working_directory_marks_project() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["a", "a-2"] {
+            touch(tmp.path().join(name).join(".venv/pyvenv.cfg"));
+        }
+        mkdir(tmp.path().join("a/src"));
+        for cwd in ["a", "a/src"] {
+            let mut found = scan(tmp.path());
+            let python = ProcInfo {
+                name: "python3".into(),
+                exe: Some("/usr/bin/python3".into()),
+                cmd: "python script.py".into(),
+                cwd: Some(tmp.path().join(cwd)),
+                ..Default::default()
+            };
+            mark_in_use(&mut found, &[python]);
+            assert_eq!(found.len(), 2);
+            for art in &found {
+                assert_eq!(art.in_use, art.project == tmp.path().join("a"));
+            }
+        }
+    }
+
+    #[test]
+    fn global_cache_is_in_use_while_its_tool_runs() {
+        let home = TempDir::new().unwrap();
+        let cache = home.path().join("cache");
+        let pip = cache.join(if cfg!(windows) { "pip/Cache" } else { "pip" });
+        let cargo = mkdir(home.path().join(".cargo/registry"));
+        let npm = mkdir(home.path().join(".npm/_cacache"));
+        let gradle = mkdir(home.path().join(".gradle/caches"));
+        mkdir(pip.clone());
+        for (name, expected) in [
+            ("cargo", Some(&cargo)),
+            ("rustc.exe", Some(&cargo)),
+            ("npm", Some(&npm)),
+            ("node", Some(&npm)),
+            ("pip3", Some(&pip)),
+            ("pip3.12", Some(&pip)),
+            ("Python", Some(&pip)),
+            ("python3.12", Some(&pip)),
+            ("gradle", Some(&gradle)),
+            ("java", Some(&gradle)),
+            ("bash", None),
+            ("cargo-ship", None),
+        ] {
+            let mut found = global_caches_in(home.path(), Some(&cache));
+            assert_eq!(found.len(), 4);
+            let proc = ProcInfo {
+                name: name.into(),
+                ..Default::default()
+            };
+            mark_in_use(&mut found, &[proc]);
+            let used: Vec<_> = found.iter().filter(|a| a.in_use).map(|a| &a.path).collect();
+            assert_eq!(used, expected.into_iter().collect::<Vec<_>>(), "{name}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_not_followed() {
@@ -578,13 +770,13 @@ mod tests {
     fn agent_scratch_found_and_recent_is_in_use() {
         let tmp = TempDir::new().unwrap();
         let agent = tmp.path().join("claude-501");
-        let old = agent.join("s/A/scratchpad");
-        let new = agent.join("s/B/scratchpad");
-        let tasks = agent.join("sesi/tasks");
+        let old = agent.join("s/000000000001/scratchpad");
+        let new = agent.join("s/000000000002/scratchpad");
+        let tasks = agent.join("56d7271c-8ac2-4ad6-bef7-662284196216/tasks");
         sparse(old.join("sub/x"), 30);
         sparse(new.join("sub/x"), 20);
         sparse(tasks.join("x.output"), 10);
-        mkdir(agent.join("s/C/lain"));
+        mkdir(agent.join("s/000000000003/lain"));
         age(&old, 2 * HOUR);
         age(&tasks, 2 * HOUR);
         // Satu file baru di dalam sudah cukup.
@@ -603,22 +795,141 @@ mod tests {
             [false, true, false]
         );
         assert!(found.iter().all(|a| a.kind == ArtifactKind::AgentScratch));
-        assert_eq!(found[0].project, agent.join("s/A"));
+        assert_eq!(found[0].project, agent.join("s/000000000001"));
     }
 
     /// Di Windows namanya tanpa nomor user.
     #[test]
-    fn agent_folder_without_user_id_is_found() {
+    fn agent_folder_without_user_id_only_on_windows() {
         let tmp = TempDir::new().unwrap();
-        let dir = mkdir(tmp.path().join("claude").join("s/A/scratchpad"));
+        let dir = mkdir(tmp.path().join("claude").join("s/000000000001/scratchpad"));
         let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
-        assert_eq!(paths(&found), [dir]);
+        let expected: &[&Path] = if cfg!(windows) { &[&dir] } else { &[] };
+        assert_eq!(paths(&found), expected);
+    }
+
+    #[test]
+    fn agent_sessions_inside_project_folders_are_found() {
+        let tmp = TempDir::new().unwrap();
+        let session = tmp
+            .path()
+            .join("claude-501/-Users-a-Dev/56d7271c-8ac2-4ad6-bef7-662284196216");
+        let expected = [
+            mkdir(session.join("scratchpad")),
+            mkdir(session.join("tasks")),
+        ];
+        mkdir(session.join("started"));
+        let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
+        assert_eq!(paths(&found), expected);
+        assert!(found.iter().all(|a| a.project == session));
+    }
+
+    #[test]
+    fn user_work_in_temp_is_not_a_leftover() {
+        let tmp = TempDir::new().unwrap();
+        for dir in [
+            "tmpl-project",
+            "claude/src/tasks",
+            "claude-code-fork/src/tasks",
+            "claude-code-fork/s/000000000001/scratchpad",
+            "claude-501/src/tasks",
+            "claude-501/proyek/facade-decade/tasks",
+            "claude-/s/000000000001/scratchpad",
+        ] {
+            mkdir(tmp.path().join(dir));
+        }
+        let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
+        assert_eq!(found, []);
+    }
+
+    /// Satu folder yang baru dipakai berarti seluruh sesinya masih berjalan.
+    #[test]
+    fn recent_change_applies_to_the_whole_session() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("claude-501/-Users-a");
+        let active = project.join("00000000-0001");
+        let idle = project.join("00000000-0002");
+        for session in [&active, &idle] {
+            for child in ["scratchpad", "tasks"] {
+                age(&mkdir(session.join(child)), 2 * HOUR);
+            }
+        }
+        touch(active.join("tasks/x.output"));
+        let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
+        assert_eq!(found.len(), 4);
+        for art in &found {
+            assert_eq!(art.in_use, art.project == active, "{}", art.path.display());
+        }
+    }
+
+    /// Satu file baru di antara ribuan file lama tetap terlihat, di mana pun
+    /// urutannya.
+    #[test]
+    fn recent_file_among_many_is_noticed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = mkdir(tmp.path().join("claude-501/s/000000000001/scratchpad"));
+        for i in 0..10_050 {
+            File::create(dir.join(i.to_string())).unwrap();
+        }
+        age(&dir, 2 * HOUR);
+        let last = WalkDir::new(&dir).into_iter().last().unwrap().unwrap();
+        File::options()
+            .write(true)
+            .open(last.path())
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
+        assert!(found[0].in_use);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_own_entries_count() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let meta = tmp.path().metadata().unwrap();
+        assert!(owned_by(&meta, meta.uid()));
+        assert!(!owned_by(&meta, meta.uid() + 1));
+    }
+
+    #[test]
+    fn generated_temp_names() {
+        for name in [
+            ".tmpAbc123",
+            "tmpab_4xyz9",
+            "tmp.N4JPfOw4CJ",
+            "tmp-12345",
+            "pytest-of-rilo",
+            "jest_rs",
+            "cargo-test-x",
+            "codex-x",
+        ] {
+            assert!(is_temp_test_name(name), "{name}");
+        }
+        for name in [
+            "tmp",
+            ".tmp",
+            "tmp.",
+            "tmp-",
+            ".tmpAbc",
+            ".tmpAbc1234",
+            ".tmpAbc-12",
+            "tmpdir",
+            "tmpAB_4xyz9",
+            "tmpl-project",
+            "tmp-lama",
+            "tmp.my-app",
+            "random-dir",
+        ] {
+            assert!(!is_temp_test_name(name), "{name}");
+        }
     }
 
     #[test]
     fn recent_limit_is_60_minutes() {
         let tmp = TempDir::new().unwrap();
-        mkdir(tmp.path().join("tmpabc"));
+        mkdir(tmp.path().join("tmpabcd1234"));
         let roots = [tmp.path().to_path_buf()];
         let changed = agent_leftovers_in(&roots, SystemTime::now())[0]
             .last_used
@@ -633,14 +944,14 @@ mod tests {
     #[test]
     fn temp_test_dirs_matched() {
         let tmp = TempDir::new().unwrap();
-        for name in [".tmpAbc", "pytest-of-rilo", "random-dir"] {
+        for name in [".tmpAbc123", "pytest-of-rilo", "random-dir"] {
             mkdir(tmp.path().join(name));
         }
         let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
         assert_eq!(
             paths(&found),
             [
-                tmp.path().join(".tmpAbc"),
+                tmp.path().join(".tmpAbc123"),
                 tmp.path().join("pytest-of-rilo")
             ]
         );
@@ -653,8 +964,8 @@ mod tests {
     fn temp_roots_are_never_returned_and_counted_once() {
         let tmp = TempDir::new().unwrap();
         let outer = tmp.path().to_path_buf();
-        let inner = mkdir(outer.join("tmpdir"));
-        let child = mkdir(inner.join("tmpchild"));
+        let inner = mkdir(outer.join("tmpinner_01"));
+        let child = mkdir(inner.join("tmpchild_01"));
         let roots = [
             outer.clone(),
             inner,
@@ -669,19 +980,19 @@ mod tests {
     #[test]
     fn leftover_symlinks_are_ignored() {
         let real = TempDir::new().unwrap();
-        mkdir(real.path().join("s/A/scratchpad"));
+        mkdir(real.path().join("s/000000000001/scratchpad"));
         let tmp = TempDir::new().unwrap();
         let link = |to: &Path, name: &str| {
             std::os::unix::fs::symlink(to, tmp.path().join(name)).unwrap();
         };
         link(real.path(), "claude-501");
-        link(real.path(), "tmplink");
+        link(real.path(), "tmplink_001");
         mkdir(tmp.path().join("claude-502"));
         link(&real.path().join("s"), "claude-502/s");
-        mkdir(tmp.path().join("claude-503/s/A"));
+        mkdir(tmp.path().join("claude-503/s/000000000001"));
         link(
-            &real.path().join("s/A/scratchpad"),
-            "claude-503/s/A/scratchpad",
+            &real.path().join("s/000000000001/scratchpad"),
+            "claude-503/s/000000000001/scratchpad",
         );
         assert_eq!(
             agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now()),

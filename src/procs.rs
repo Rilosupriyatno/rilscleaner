@@ -18,6 +18,8 @@ pub struct ProcInfo {
     pub name: String,
     pub exe: Option<PathBuf>,
     pub cmd: String,
+    /// Folder kerja; `None` bila tidak boleh dibaca (proses user lain).
+    pub cwd: Option<PathBuf>,
     /// Persen dari satu inti CPU; bisa lebih dari 100.
     pub cpu: f32,
     /// Byte memori residen.
@@ -166,7 +168,7 @@ fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags 
 
 /// Nama proses dan nama berkas exe-nya, dalam bentuk baku. Keduanya perlu
 /// karena program bisa mengganti nama prosesnya (node menjadi "MainThread").
-fn names(p: &ProcInfo) -> impl Iterator<Item = String> {
+pub(crate) fn names(p: &ProcInfo) -> impl Iterator<Item = String> + use<> {
     let exe = p.exe.as_deref().map(|e| file_name(&e.to_string_lossy()));
     [Some(base_name(&p.name)), exe.map(|n| base_name(&n))]
         .into_iter()
@@ -752,7 +754,8 @@ impl Sampler {
                 .with_user(UpdateKind::OnlyIfNotSet)
                 // Selalu dibaca ulang karena exec() mengganti isinya.
                 .with_exe(UpdateKind::Always)
-                .with_cmd(UpdateKind::Always),
+                .with_cmd(UpdateKind::Always)
+                .with_cwd(UpdateKind::Always),
         );
         self.windows.refresh(WINDOWS_TTL, window_pids);
         self.autostart.refresh(AUTOSTART_TTL, read_autostart);
@@ -792,6 +795,7 @@ impl Sampler {
             name: p.name().to_string_lossy().into_owned(),
             exe: p.exe().map(Path::to_path_buf),
             cmd: cmd.join(" "),
+            cwd: p.cwd().map(Path::to_path_buf),
             cpu: p.cpu_usage(),
             mem: p.memory(),
             age_secs: p.run_time(),
@@ -1352,6 +1356,9 @@ mod tests {
             .unwrap();
         assert!(me.own_user && me.flags.protected && !me.flags.orphan);
         assert!(me.mem > 0 && me.exe.is_some());
+        let cwd = me.cwd.as_ref().unwrap().canonicalize().unwrap();
+        let expected = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(cwd, expected);
         assert!(snap.mem_total > 0 && snap.mem_used <= snap.mem_total);
     }
 

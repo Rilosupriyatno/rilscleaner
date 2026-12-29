@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use anyhow::{Context, bail};
 
@@ -104,15 +105,26 @@ fn remove_permanently(p: &Path) -> std::io::Result<()> {
 
 /// Total ukuran file di `p`. Symlink tidak diikuti dan dihitung nol.
 pub fn path_size(p: &Path) -> u64 {
-    walkdir::WalkDir::new(p)
+    size_and_newest_change(p).0
+}
+
+/// [`path_size`] beserta waktu ubah terbaru di antara `p` dan semua isinya.
+pub(crate) fn size_and_newest_change(p: &Path) -> (u64, Option<SystemTime>) {
+    let mut size = 0;
+    let mut newest = None;
+    let entries = walkdir::WalkDir::new(p)
         .follow_links(false)
-        .follow_root_links(false)
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| meta.len())
-        .sum()
+        .follow_root_links(false);
+    for entry in entries.into_iter().flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            size += meta.len();
+        }
+        newest = newest.max(meta.modified().ok());
+    }
+    (size, newest)
 }
 
 /// Hapus permanen dengan hak admin; memunculkan dialog elevasi OS dan menunggu
