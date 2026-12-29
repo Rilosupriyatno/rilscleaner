@@ -26,7 +26,30 @@ use std::time::SystemTime;
 const LIST_WIDTH: f32 = 300.0;
 const APP_HEIGHT: f32 = 34.0;
 pub(super) const SELECT_SAFE: &str = "Pilih semua yang aman";
+pub(super) const SELECT_CAREFUL: &str = "Pilih semua kecuali Bahaya";
 pub(super) const CLEAR: &str = "Batalkan pilihan";
+pub(super) const SAFE_HELP: &str = "Hanya baris yang terlihat dan berbadge Aman";
+pub(super) const CAREFUL_HELP: &str =
+    "Baris yang terlihat berbadge Aman dan Hati-hati; baca alasan Hati-hati sebelum melanjutkan";
+
+/// Tombol pilihan massal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pick {
+    Safe,
+    /// Aman dan Hati-hati; Bahaya tetap harus dicentang satu per satu.
+    Careful,
+    Clear,
+}
+
+impl Pick {
+    pub(super) fn takes(self, verdict: &Verdict) -> bool {
+        match self {
+            Self::Safe => verdict.is_safe(),
+            Self::Careful => !verdict.is_blocked(),
+            Self::Clear => false,
+        }
+    }
+}
 enum ListMessage {
     Apps(Vec<InstalledApp>),
     Size(usize, u64),
@@ -801,14 +824,22 @@ pub(super) fn danger_button(ui: &mut egui::Ui, enabled: bool, text: String) -> b
     ui.add_enabled(enabled, button).clicked()
 }
 
-/// `true` untuk "Pilih semua yang aman", `false` untuk "Batalkan pilihan".
-pub(super) fn select_buttons(ui: &mut egui::Ui) -> Option<bool> {
-    let help = "Hanya baris yang terlihat dan berbadge Aman";
-    if ui.button(SELECT_SAFE).on_hover_text(help).clicked() {
-        Some(true)
-    } else {
-        ui.button(CLEAR).clicked().then_some(false)
+pub(super) fn select_buttons(ui: &mut egui::Ui) -> Option<Pick> {
+    let mut pick = None;
+    if ui.button(SELECT_SAFE).on_hover_text(SAFE_HELP).clicked() {
+        pick = Some(Pick::Safe);
     }
+    if ui
+        .button(SELECT_CAREFUL)
+        .on_hover_text(CAREFUL_HELP)
+        .clicked()
+    {
+        pick = Some(Pick::Careful);
+    }
+    if ui.button(CLEAR).clicked() {
+        pick = Some(Pick::Clear);
+    }
+    pick
 }
 
 fn size_cell(size: Option<u64>) -> list::Tag {
@@ -878,12 +909,11 @@ impl Detail {
         ui.horizontal_wrapped(|ui| {
             let ready = self.leftovers.is_some();
             clicked = danger_button(ui, ready, "Hapus Paksa".into());
-            if let Some(select) = select_buttons(ui) {
+            if let Some(pick) = select_buttons(ui) {
                 for leftover in self.leftovers.iter_mut().flatten() {
                     // "Pilih semua yang aman" kembali mengikuti badge-nya.
-                    leftover.chosen = !select;
-                    leftover.checked = false;
-                    leftover.follow_badge(running);
+                    leftover.chosen = pick != Pick::Safe;
+                    leftover.checked = !leftover.claimed && pick.takes(&leftover.verdict(running));
                 }
             }
             let rows = self.leftovers.as_deref().unwrap_or_default();
@@ -1020,9 +1050,9 @@ impl Orphans {
         let mut clicked = false;
         ui.horizontal_wrapped(|ui| {
             let select = ui.add_enabled_ui(measured, select_buttons).inner;
-            if let Some(select) = select {
+            if let Some(pick) = select {
                 for row in rows.iter_mut() {
-                    row.checked = select && row.verdict.is_safe();
+                    row.checked = pick.takes(&row.verdict);
                 }
             }
             let chosen = rows.iter().filter(|r| r.checked);
@@ -1387,6 +1417,8 @@ mod tests {
             rows.map(|l| l.checked).collect::<Vec<_>>()
         };
         assert_eq!(click(SELECT_SAFE), [true, false, false, false]);
+        // Milik aplikasi lain dan folder sistem tidak pernah ikut.
+        assert_eq!(click(SELECT_CAREFUL), [true, true, false, false]);
         assert_eq!(click(CLEAR), [false; 4]);
     }
 

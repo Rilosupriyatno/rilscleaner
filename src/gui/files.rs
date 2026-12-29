@@ -8,11 +8,11 @@ use super::flow::{
 use super::list::{self, Check, Hit, Row, Tag};
 use super::monitor::chip;
 use super::send::{Stamp, Taildrop, stamp};
-use super::uninstall::{danger_button, date_cell, select_buttons};
+use super::uninstall::{Pick, danger_button, date_cell, select_buttons};
 use super::{AMBER, Confirm, DIM, TEAL, TEXT, Toast, ToastKind};
 use crate::artifacts::{
-    Artifact, ArtifactKind, agent_leftovers, classify_dir, find_artifacts, global_caches,
-    mark_in_use, mark_opened,
+    AgentSession, Artifact, ArtifactKind, agent_leftovers, classify_dir, find_artifacts,
+    global_caches, mark_in_use, mark_opened,
 };
 use crate::dupes::{DupeGroup, find_duplicates, unsafe_deletions, validate_selection};
 use crate::files::{
@@ -236,20 +236,12 @@ impl Page {
         self.items.iter_mut().for_each(|item| item.checked = false);
     }
 
-    fn select_all(&mut self) {
-        self.block = None;
-        for i in 0..self.items.len() {
-            let item = &self.items[i];
-            self.items[i].checked = self.shows(item) && !item.verdict.is_blocked();
-        }
-    }
-
     /// Hanya baris yang terlihat, jadi isi kelompok yang ditutup tidak ikut.
-    fn select_safe(&mut self) {
+    fn select(&mut self, pick: Pick) {
         self.clear();
         for line in self.lines() {
             if let Line::Item(i) = line {
-                self.items[i].checked = self.items[i].verdict.is_safe();
+                self.items[i].checked = pick.takes(&self.items[i].verdict);
             }
         }
     }
@@ -343,11 +335,25 @@ fn dupe_page(dupes: Vec<DupeGroup>, root: &Path) -> Page {
     }
 }
 
+/// Keterangan sesi Claude pemilik sebuah kelompok sisa agent.
+fn session_label(session: Option<&AgentSession>) -> String {
+    match session {
+        Some(AgentSession::Live { pid, title }) => format!("Sesi aktif \"{title}\" ({pid})"),
+        Some(AgentSession::Ended { title: Some(title) }) => format!("Sesi selesai \"{title}\""),
+        Some(AgentSession::Ended { title: None }) => "Sesi selesai".into(),
+        None => "Sesi tidak dikenali".into(),
+    }
+}
+
 /// Dikelompokkan per proyek atau sesi; kelompok terbesar dulu.
 fn artifact_page(arts: Vec<Artifact>, home: Option<&Path>) -> Page {
     let mut totals: HashMap<PathBuf, u64> = HashMap::new();
+    let mut sessions: HashMap<PathBuf, String> = HashMap::new();
     for art in &arts {
         *totals.entry(art.project.clone()).or_default() += art.size;
+        if art.kind == ArtifactKind::AgentScratch {
+            sessions.insert(art.project.clone(), session_label(art.session.as_ref()));
+        }
     }
     let mut projects: Vec<(PathBuf, u64)> = totals.into_iter().collect();
     projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -385,7 +391,10 @@ fn artifact_page(arts: Vec<Artifact>, home: Option<&Path>) -> Page {
     let groups = projects
         .iter()
         .map(|(project, _)| Group {
-            title: project.display().to_string(),
+            title: match sessions.get(project) {
+                Some(label) => format!("{label} — {}", project.display()),
+                None => project.display().to_string(),
+            },
             open: true,
         })
         .collect();
@@ -1031,13 +1040,8 @@ impl Files {
             if mode.can_send() {
                 send = self.taildrop.button(ui, count);
             }
-            if mode.can_send() && ui.button("Pilih semua").clicked() {
-                page.select_all();
-            }
-            match select_buttons(ui) {
-                Some(true) => page.select_safe(),
-                Some(false) => page.clear(),
-                None => {}
+            if let Some(pick) = select_buttons(ui) {
+                page.select(pick);
             }
             match blocked {
                 Some(why) => ui.colored_label(AMBER, why),
@@ -1276,6 +1280,7 @@ mod tests {
             in_use,
             users: Vec::new(),
             opened_checked: true,
+            session: None,
         }
     }
 
@@ -1317,7 +1322,7 @@ mod tests {
         assert_eq!(page.blocked(), None);
         page.clear();
         assert_eq!(page.chosen().count(), 0);
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(page.chosen().count(), 3);
     }
 
@@ -1398,7 +1403,7 @@ mod tests {
             let art = art(Path::new(path), kind, in_use);
             let mut page = artifact_page(vec![art], Some(home));
             let first = page.items[0].checked;
-            page.select_safe();
+            page.select(Pick::Safe);
             (first, page.items[0].checked)
         };
         assert_eq!(
@@ -1438,13 +1443,13 @@ mod tests {
             page.items.push(item);
         }
         let checked = |page: &Page| page.items.iter().map(|i| i.checked).collect::<Vec<_>>();
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(checked(&page), [true, false, false, true]);
         page.kind = Some(FileKind::Video);
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(checked(&page), [true, false, false, false]);
         // "Pilih semua" pun tidak pernah memilih yang berbahaya.
-        page.select_all();
+        page.select(Pick::Careful);
         assert_eq!(checked(&page), [true, true, false, false]);
         page.items[2].checked = true;
         assert_eq!(page.chosen().count(), 2);
@@ -1454,7 +1459,7 @@ mod tests {
         // Isi kelompok yang ditutup tidak terlihat.
         let (_dir, mut page) = dupes();
         page.groups[0].open = false;
-        page.select_safe();
+        page.select(Pick::Safe);
         assert!(page.chosen().all(|item| item.group == 1));
         assert_eq!(page.blocked(), None);
     }
@@ -1573,12 +1578,12 @@ mod tests {
             "/home/saya/Downloads/a.bin",
         ]);
         assert_eq!(checked(&page), [false, false, true]);
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(checked(&page), [false, false, true]);
         // Yang pemakainya belum diperiksa tidak pernah dianggap aman.
         page.judge(&Openers::new(), Some(Path::new("/home/saya")));
         assert_eq!(checked(&page), [false; 3]);
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(checked(&page), [false; 3]);
     }
 
@@ -1595,7 +1600,7 @@ mod tests {
         // Semua salinan di cache: tidak ada yang aman dihapus.
         let mut page = old_group(&[cache, "/home/saya/.cache/a.bin"]);
         assert!(page.items[0].original);
-        page.select_safe();
+        page.select(Pick::Safe);
         assert_eq!(checked(&page), [false, false]);
     }
 

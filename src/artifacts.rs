@@ -2,7 +2,7 @@
 //! Modul ini hanya melaporkan; penghapusan tetap lewat `remove`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::DirEntry;
+use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -61,6 +61,17 @@ pub struct Artifact {
     pub users: Vec<(u32, String)>,
     /// [`mark_opened`] berhasil memeriksa semua file yang diwakilkan.
     pub opened_checked: bool,
+    /// Sesi Claude Code pemilik scratchpad agent; `None` bila tidak diketahui.
+    pub session: Option<AgentSession>,
+}
+
+/// Keadaan sesi Claude Code pemilik sisa agent, dari `~/.claude`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSession {
+    /// Masih berjalan di proses `pid`.
+    Live { pid: u32, title: String },
+    /// Tidak ada proses yang menjalankannya lagi.
+    Ended { title: Option<String> },
 }
 
 /// Jenis artefak `dir`, dari namanya dan penanda di sebelah atau di dalamnya.
@@ -189,6 +200,7 @@ fn measure(path: PathBuf, kind: ArtifactKind, project: PathBuf) -> Option<Artifa
         in_use: false,
         users: Vec::new(),
         opened_checked: false,
+        session: None,
     })
 }
 
@@ -263,7 +275,7 @@ pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
                 .collect(),
         })
         .collect();
-    for art in arts {
+    for art in arts.iter_mut() {
         let shared_by = match art.kind {
             ArtifactKind::GlobalCache => cache_tools(&art.path),
             _ => &[],
@@ -287,6 +299,99 @@ pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
             .collect();
         art.in_use |= !art.users.is_empty();
     }
+    if let Some(home) = dirs::home_dir() {
+        mark_sessions(arts, procs, &home.join(".claude"));
+    }
+}
+
+/// Isi [`Artifact::session`] untuk scratchpad agent yang foldernya bernama ID
+/// sesi Claude Code. Sesi yang masih berjalan menjadi pemakainya.
+///
+/// Sesi baru dianggap selesai bila setiap proses `claude` milik user terdaftar
+/// di `claude_dir/sessions`; kalau tidak, sesi lain itu bisa saja pemiliknya.
+pub fn mark_sessions(arts: &mut [Artifact], procs: &[ProcInfo], claude_dir: &Path) {
+    let live = live_sessions(&claude_dir.join("sessions"), procs);
+    let complete = procs
+        .iter()
+        .filter(|p| p.own_user && matches!(p.name.as_str(), "claude" | "claude.exe"))
+        .all(|p| live.values().any(|(pid, _)| *pid == p.pid));
+    for art in arts
+        .iter_mut()
+        .filter(|a| a.kind == ArtifactKind::AgentScratch)
+    {
+        let Some(id) = art
+            .project
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_uuid(n))
+        else {
+            continue;
+        };
+        art.session = match live.get(id) {
+            Some((pid, title)) => {
+                art.users.push((*pid, format!("sesi Claude \"{title}\"")));
+                art.in_use = true;
+                Some(AgentSession::Live {
+                    pid: *pid,
+                    title: title.clone(),
+                })
+            }
+            None if complete => {
+                let folder = art.project.parent().and_then(|p| p.file_name());
+                let transcript = folder.map(|f| {
+                    claude_dir
+                        .join("projects")
+                        .join(f)
+                        .join(format!("{id}.jsonl"))
+                });
+                Some(AgentSession::Ended {
+                    title: transcript.as_deref().and_then(session_title),
+                })
+            }
+            None => None,
+        };
+    }
+}
+
+/// ID sesi ke (PID, nama) dari `<pid>.json` yang prosesnya masih berjalan.
+fn live_sessions(dir: &Path, procs: &[ProcInfo]) -> HashMap<String, (u32, String)> {
+    let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return HashMap::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
+            let pid = u32::try_from(json["pid"].as_u64()?).ok()?;
+            let id = json["sessionId"].as_str()?.to_string();
+            let name = json["name"].as_str().unwrap_or("tanpa nama").to_string();
+            alive.contains(&pid).then_some((id, (pid, name)))
+        })
+        .collect()
+}
+
+/// Judul sesi dari transkripnya: judul buatan user, atau judul otomatis terakhir.
+fn session_title(transcript: &Path) -> Option<String> {
+    let text = fs::read_to_string(transcript).ok()?;
+    let (mut custom, mut auto) = (None, None);
+    for line in text.lines().filter(|l| l.contains("-title\"")) {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match json["type"].as_str() {
+            Some("custom-title") => custom = json["customTitle"].as_str().map(String::from),
+            Some("ai-title") => auto = json["aiTitle"].as_str().map(String::from),
+            _ => {}
+        }
+    }
+    custom.or(auto).filter(|t| !t.trim().is_empty())
+}
+
+fn is_uuid(name: &str) -> bool {
+    let groups: Vec<usize> = name.split('-').map(str::len).collect();
+    groups == [8, 4, 4, 4, 12] && name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// Tandai artefak yang foldernya atau file terbarunya sedang dibuka proses.
@@ -412,9 +517,8 @@ fn is_generated_suffix(suffix: &str) -> bool {
     let suffix = suffix.trim_start_matches(['-', '_', '.']);
     let has = |test: fn(&u8) -> bool| suffix.as_bytes().iter().any(test);
     let all = |test: fn(&u8) -> bool| suffix.as_bytes().iter().all(test);
-    let groups: Vec<usize> = suffix.split('-').map(str::len).collect();
-    if groups == [8, 4, 4, 4, 12] {
-        return all(|b| b.is_ascii_hexdigit() || *b == b'-');
+    if is_uuid(suffix) {
+        return true;
     }
     if !all(u8::is_ascii_alphanumeric) {
         return false;
@@ -913,6 +1017,7 @@ mod tests {
                 in_use: false,
                 users: Vec::new(),
                 opened_checked: false,
+                session: None,
             };
             is_clearly_abandoned(&art, now)
         };
@@ -1063,6 +1168,84 @@ mod tests {
         let found = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
         assert_eq!(paths(&found), expected);
         assert!(found.iter().all(|a| a.project == session));
+    }
+
+    #[test]
+    fn claude_sessions_are_named_live_or_ended() {
+        let tmp = TempDir::new().unwrap();
+        let claude = tmp.path().join(".claude");
+        let (live, ended) = (
+            "11111111-2222-3333-4444-555555555555",
+            "a1aaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        );
+        let pad = |id: &str| {
+            mkdir(
+                tmp.path()
+                    .join(format!("claude-501/-Users-a-Dev/{id}/scratchpad")),
+            )
+        };
+        let (live_pad, ended_pad) = (pad(live), pad(ended));
+        let hashed = mkdir(tmp.path().join("claude-501/s/123456789012/scratchpad"));
+        fs::create_dir_all(claude.join("sessions")).unwrap();
+        fs::write(
+            claude.join("sessions/42.json"),
+            format!(r#"{{"pid":42,"sessionId":"{live}","name":"Riset"}}"#),
+        )
+        .unwrap();
+        // Berkas sesi yang prosesnya sudah tidak ada tidak dihitung.
+        fs::write(
+            claude.join("sessions/9.json"),
+            format!(r#"{{"pid":9,"sessionId":"{ended}","name":"Lama"}}"#),
+        )
+        .unwrap();
+        fs::create_dir_all(claude.join("projects/-Users-a-Dev")).unwrap();
+        fs::write(
+            claude.join(format!("projects/-Users-a-Dev/{ended}.jsonl")),
+            concat!(
+                r#"{"type":"ai-title","aiTitle":"Judul awal"}"#,
+                "\n",
+                r#"{"type":"message","text":"-title\""}"#,
+                "\n",
+                r#"{"type":"ai-title","aiTitle":"Bersihkan cache"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let claude_proc = |pid| ProcInfo {
+            pid,
+            name: "claude".into(),
+            own_user: true,
+            ..Default::default()
+        };
+        let judge = |procs: &[ProcInfo]| {
+            let mut arts = agent_leftovers_in(&[tmp.path().to_path_buf()], SystemTime::now());
+            mark_sessions(&mut arts, procs, &claude);
+            let of = |path: &Path| arts.iter().find(|a| a.path == path).unwrap().clone();
+            (of(&live_pad), of(&ended_pad), of(&hashed))
+        };
+
+        let (l, e, h) = judge(&[claude_proc(42)]);
+        assert_eq!(
+            l.session,
+            Some(AgentSession::Live {
+                pid: 42,
+                title: "Riset".into()
+            })
+        );
+        assert!(l.in_use);
+        assert_eq!(l.users, [(42, "sesi Claude \"Riset\"".to_string())]);
+        assert_eq!(
+            e.session,
+            Some(AgentSession::Ended {
+                title: Some("Bersihkan cache".into())
+            })
+        );
+        assert!(e.users.is_empty());
+        assert_eq!(h.session, None, "folder tanpa ID sesi");
+
+        // Ada proses claude yang tidak terdaftar: bisa saja pemiliknya.
+        let (_, e, _) = judge(&[claude_proc(42), claude_proc(77)]);
+        assert_eq!(e.session, None);
     }
 
     #[test]

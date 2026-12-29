@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use crate::artifacts::{Artifact, ArtifactKind, is_clearly_abandoned};
+use crate::artifacts::{AgentSession, Artifact, ArtifactKind, is_clearly_abandoned};
 use crate::identify::FileKind;
 use crate::privacy::is_app_data;
 use crate::procs::{ProcInfo, is_dev, is_shell, names, refusal};
@@ -507,10 +507,17 @@ pub fn artifact(art: &Artifact, home: Option<&Path>, now: SystemTime) -> Verdict
             .is_some_and(|rest| rest.starts_with("/."))
     });
     let agent = matches!(art.kind, AgentScratch | TempTest);
+    // Sesi yang sudah selesai cukup diam sebentar; yang tidak diketahui sehari.
+    let ended = matches!(art.session, Some(AgentSession::Ended { .. }));
+    let (quiet, quiet_reason) = if ended {
+        (60 * 60, "diubah kurang dari 1 jam lalu")
+    } else {
+        (24 * 60 * 60, "diubah kurang dari 24 jam lalu")
+    };
     let idle = art
         .last_used
         .and_then(|time| now.duration_since(time).ok())
-        .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        .is_some_and(|age| age > Duration::from_secs(quiet));
     let mut why = Vec::new();
     if !art.users.is_empty() {
         why.push(used_reason(&art.users));
@@ -528,13 +535,13 @@ pub fn artifact(art: &Artifact, home: Option<&Path>, now: SystemTime) -> Verdict
             art.kind == PythonVenv && !has_python_manifest(&art.project),
             "tidak ada daftar paket di sebelahnya, jadi sulit dibuat ulang",
         ),
-        (agent && !idle, "diubah kurang dari 24 jam lalu"),
+        (agent && !idle, quiet_reason),
         (
             agent && !art.opened_checked && art.users.is_empty(),
             "pemakainya belum diperiksa",
         ),
         (
-            agent && idle && !is_clearly_abandoned(art, now),
+            agent && idle && !ended && !is_clearly_abandoned(art, now),
             "namanya bisa jadi folder buatan Anda sendiri",
         ),
     ]));
@@ -562,6 +569,10 @@ pub fn artifact(art: &Artifact, home: Option<&Path>, now: SystemTime) -> Verdict
         GlobalCache => (
             "cache unduhan yang diisi ulang otomatis",
             "Paket diunduh ulang saat dibutuhkan; build pertama butuh internet dan lebih lama.",
+        ),
+        AgentScratch if ended => (
+            "sisa sesi Claude yang sudah selesai",
+            "Catatan dan file sementara sesi itu hilang; proyek Anda tidak berubah.",
         ),
         AgentScratch => (
             "sisa sesi agent yang diam lebih dari 24 jam",
@@ -1107,6 +1118,29 @@ mod tests {
     }
 
     #[test]
+    fn ended_claude_session_is_safe_after_an_hour() {
+        let now = SystemTime::now();
+        let judge = |session, minutes: u64| {
+            let art = Artifact {
+                path: "/tmp/claude-1/-U-a/11111111-2222-3333-4444-555555555555/scratchpad".into(),
+                kind: ArtifactKind::AgentScratch,
+                project: "/tmp/claude-1/-U-a/11111111-2222-3333-4444-555555555555".into(),
+                size: 1,
+                last_used: Some(now - Duration::from_secs(minutes * 60)),
+                in_use: false,
+                users: Vec::new(),
+                opened_checked: true,
+                session,
+            };
+            artifact(&art, Some(Path::new(HOME)), now).level
+        };
+        let ended = || Some(AgentSession::Ended { title: None });
+        assert_eq!(judge(ended(), 90), Aman);
+        assert_eq!(judge(ended(), 30), HatiHati);
+        assert_eq!(judge(None, 90), HatiHati, "pemilik tidak diketahui");
+    }
+
+    #[test]
     fn artifact_table() {
         use ArtifactKind::*;
         let now = SystemTime::now();
@@ -1121,6 +1155,7 @@ mod tests {
                 in_use,
                 users: Vec::new(),
                 opened_checked: true,
+                session: None,
             };
             artifact(&art, Some(Path::new(HOME)), now).level
         };
@@ -1197,6 +1232,7 @@ mod tests {
             in_use: true,
             users: vec![(9, "node".into())],
             opened_checked: true,
+            session: None,
         };
         let home = Some(Path::new(HOME));
         let verdict = artifact(&art, home, SystemTime::now());

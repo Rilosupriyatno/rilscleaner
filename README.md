@@ -27,8 +27,9 @@ konfirmasi:
 | ⚠ Hati-hati | Mungkin data Anda, masih dipakai, atau tidak dikenali RilsCleaner |
 | ✖ Bahaya | Bagian sistem atau sesi yang menjalankan RilsCleaner; tidak bisa dipilih |
 
-**Pilih semua yang aman** hanya mencentang baris yang terlihat dan berbadge Aman. Badge ini
-penilaian otomatis: "tidak terdeteksi" bukan berarti pasti tidak dipakai.
+**Pilih semua yang aman** hanya mencentang baris yang terlihat dan berbadge Aman. **Pilih semua
+kecuali Bahaya** ikut mencentang yang Hati-hati; baca alasannya dulu. Bahaya tidak pernah
+tercentang. Badge ini penilaian otomatis: "tidak terdeteksi" bukan berarti pasti tidak dipakai.
 
 ### Uninstaller
 
@@ -50,6 +51,10 @@ penilaian otomatis: "tidak terdeteksi" bukan berarti pasti tidak dipakai.
 | Duplikat | File minimal 1 MB yang isinya sama persis; minimal satu salinan selalu disisakan |
 | Artefak Build | Hasil build, dependensi, dan cache yang bisa dibuat ulang |
 | Sisa Agent | Folder sementara yang ditinggalkan AI agent dan test |
+
+Di Sisa Agent, folder milik sesi Claude Code diberi judul sesinya dari `~/.claude`: **Sesi aktif**
+(masih berjalan, Hati-hati), **Sesi selesai** (Aman setelah 1 jam diam), atau **Sesi tidak
+dikenali** (folder yang namanya tidak memuat ID sesi; Aman setelah 24 jam diam).
 
 File yang sedang dibuka proses diberi label nama dan PID-nya. File terpilih juga bisa dikirim ke
 perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.

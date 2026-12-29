@@ -1,6 +1,6 @@
 //! Tab Monitor: kartu CPU/RAM/GPU, filter, dan tabel proses.
 
-use super::uninstall::{CLEAR, SELECT_SAFE};
+use super::uninstall::{CAREFUL_HELP, CLEAR, Pick, SAFE_HELP, SELECT_CAREFUL, SELECT_SAFE};
 use super::{
     AMBER, BACKGROUND, BADGE_WIDTH, BORDER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, TEAL, TEXT,
     Toast, ToastKind, level_summary, list, paint_badge, verdict_lines, verdict_tooltip,
@@ -642,13 +642,17 @@ impl Monitor {
         chosen
     }
 
-    /// Yang dipilih "Pilih semua yang aman", atau alasan tombolnya mati: batas
-    /// dan syarat pencariannya sama dengan penghentian massal.
-    fn safe<'a>(&self, rows: &[&'a ProcInfo]) -> Result<Vec<&'a ProcInfo>, String> {
+    /// Yang dipilih tombol `pick`, atau alasan tombolnya mati: batas dan syarat
+    /// pencariannya sama dengan penghentian massal.
+    fn pick<'a>(&self, rows: &[&'a ProcInfo], pick: Pick) -> Result<Vec<&'a ProcInfo>, String> {
         let mut safe = self.stoppable(rows);
-        safe.retain(|p| p.verdict.is_safe());
+        safe.retain(|p| pick.takes(&p.verdict));
         if safe.is_empty() {
-            return Err("Tidak ada yang berbadge Aman di daftar ini".into());
+            return Err(match pick {
+                Pick::Safe => "Tidak ada yang berbadge Aman di daftar ini",
+                _ => "Tidak ada yang berbadge Aman atau Hati-hati di daftar ini",
+            }
+            .into());
         }
         match self.view.bulk_block(&safe) {
             Some(why) => Err(why),
@@ -773,21 +777,25 @@ impl Monitor {
         );
         ui.label(egui::RichText::new(summary).color(DIM));
         let mut clicked = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let danger = |text: String| {
                 egui::Button::new(egui::RichText::new(text).color(RED))
                     .fill(RED.gamma_multiply(0.12))
                     .stroke(Stroke::new(1.0_f32, RED.gamma_multiply(0.5)))
             };
-            let safe = self.safe(rows);
-            let button = ui.add_enabled(safe.is_ok(), egui::Button::new(SELECT_SAFE));
-            let button = button.on_hover_text("Hanya baris yang tampil dan berbadge Aman");
-            let button = match &safe {
-                Err(why) => button.on_disabled_hover_text(why),
-                Ok(_) => button,
-            };
-            if button.clicked() {
-                self.selected = safe.iter().flatten().map(|p| key(p)).collect();
+            for (pick, text, help) in [
+                (Pick::Safe, SELECT_SAFE, SAFE_HELP),
+                (Pick::Careful, SELECT_CAREFUL, CAREFUL_HELP),
+            ] {
+                let picked = self.pick(rows, pick);
+                let button = ui.add_enabled(picked.is_ok(), egui::Button::new(text));
+                let button = match &picked {
+                    Err(why) => button.on_disabled_hover_text(why),
+                    Ok(_) => button.on_hover_text(help),
+                };
+                if button.clicked() {
+                    self.selected = picked.iter().flatten().map(|p| key(p)).collect();
+                }
             }
             if ui.button(CLEAR).clicked() {
                 self.selected.clear();
@@ -1458,13 +1466,17 @@ mod tests {
         procs[4].flags.protected = true;
         let rows: Vec<_> = procs.iter().collect();
         let safe = |m: &Monitor, rows: &[&ProcInfo]| {
-            let safe = m.safe(rows);
+            let safe = m.pick(rows, Pick::Safe);
             safe.map(|s| s.iter().map(|p| p.pid).collect::<Vec<_>>())
         };
         // Semua proses tanpa pencarian terlalu luas untuk pilihan massal.
         assert!(safe(&monitor, &rows).is_err());
         monitor.view.query = "node".into();
         assert_eq!(safe(&monitor, &rows), Ok(vec![30, 40]));
+        let careful = monitor.pick(&rows, Pick::Careful).unwrap();
+        let careful: Vec<_> = careful.iter().map(|p| p.verdict.level).collect();
+        assert!(careful.contains(&Safety::HatiHati), "{careful:?}");
+        assert!(!careful.contains(&Safety::Bahaya));
         monitor.view.query.clear();
         monitor.view.filter = Filter::Safe;
         assert_eq!(pids(&monitor.view, &procs).len(), 3);
