@@ -56,6 +56,15 @@ proses yang tertinggal, tanpa takut merusak sistem.
    permanen** (Trash tidak membebaskan ruang) — sakelar Trash tetap ada. Artefak dari proyek yang
    prosesnya sedang berjalan (exe/cwd di dalam proyek) diberi label "sedang dipakai" dan tidak
    tercentang. Pemindai tidak masuk ke dalam artefak yang sudah ditemukan.
+4b. **Sisa Agent** (permintaan user, 2026-12-29) — mode di tab File Besar untuk file/folder
+   sementara yang ditinggal AI agent setelah test. Bukti di Mac user: `/private/tmp/claude-501/s/*/
+   scratchpad` = 7,8 GB dari 60 sesi (satu sesi 3,8 GB). Lokasi yang dipindai: scratchpad Claude
+   Code (`<tmp>/claude-<uid>/s/*/scratchpad`), folder sementara Codex/agent lain di `/tmp`,
+   `$TMPDIR`/`%TEMP%`, dan folder test sementara umum di temp (`.tmp*` dari crate tempfile,
+   `pytest-of-<user>`, `tmp*` buatan mkdtemp, `jest_*`, `cargo-test*`). Ditampilkan per sesi/folder:
+   ukuran, terakhir diubah. **Diubah < 60 menit lalu atau ada proses yang membukanya → "sedang
+   dipakai", tidak tercentang** (melindungi sesi agent yang sedang berjalan). Bawaan hapus permanen
+   (temp; Trash tak membebaskan ruang).
 5. **Kirim lewat Tailscale** (permintaan user, 2026-12-29) — di tab File Besar/File Lama, tombol
    "Kirim ke perangkat…" untuk file terpilih (file saja, bukan folder): memakai Taildrop
    (`tailscale file cp -- <file> <perangkat>:`), daftar perangkat dari `tailscale status --json`
