@@ -4,6 +4,12 @@
 
 # RilsCleaner
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="Lisensi: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platform: macOS, Windows, Linux">
+  <img src="https://img.shields.io/badge/Rust-stable-orange.svg?logo=rust" alt="Rust stable">
+</p>
+
 Pembersih desktop untuk macOS, Windows, dan Linux, ditulis dengan Rust. Dibuat terutama untuk
 membereskan yang ditinggalkan AI agent: proses yang lupa dimatikan (dev server, watcher, test
 runner), folder sementara, hasil build, dan file besar.
@@ -93,3 +99,10 @@ cargo clippy --all-targets
 cargo fmt --check
 python3 assets/make_icon.py   # membuat ulang ikon (butuh Pillow)
 ```
+
+## Lisensi
+
+Dirilis di bawah [Lisensi MIT](LICENSE). Boleh dipakai, diubah, dan dibagikan, termasuk untuk
+keperluan komersial, asalkan pemberitahuan hak cipta dan lisensinya tetap disertakan. Perangkat
+lunak ini diberikan apa adanya, tanpa jaminan apa pun. Gunakan dengan hati-hati, karena aplikasi
+ini bisa menghapus file dan menghentikan proses.
