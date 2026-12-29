@@ -20,6 +20,10 @@ pub struct InstalledApp {
     pub id: Option<String>,
     /// Bundle, folder, atau file program; kosong bila tidak diketahui.
     pub location: PathBuf,
+    /// `location` hanya ditebak dari perintah uninstall atau ikon. Tebakan bisa
+    /// menunjuk aplikasi induk (Chrome, Steam), jadi hanya dipakai untuk
+    /// melindungi folder, tidak pernah untuk menghentikan proses atau menghapus.
+    pub location_derived: bool,
     pub uninstaller: Option<String>,
     /// Selalu 0 dari `list_apps`; diisi pemanggil di thread latar.
     pub size: u64,
@@ -372,6 +376,7 @@ pub fn list_apps() -> Vec<InstalledApp> {
     let mut apps = platform_apps();
     let mut seen = HashSet::new();
     apps.retain(|a| seen.insert((a.name.clone(), a.id.clone(), a.location.clone())));
+    drop_shared_guesses(&mut apps);
     apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.location.clone()));
     apps
 }
@@ -487,21 +492,42 @@ fn registry_app(
     }
     let name = text("DisplayName")?;
     let uninstaller = text("UninstallString");
-    let location = text("InstallLocation")
+    let usable = |l: &PathBuf| !cfg!(windows) || is_protected_path(l).is_none();
+    let recorded = text("InstallLocation")
         .map(|l| l.trim_matches('"').trim().to_string())
         .filter(|l| is_own_folder(&windows_parts(l)))
-        .or_else(|| program_folder(&name, uninstaller.as_deref()?))
-        .or_else(|| program_folder(&name, &text("DisplayIcon")?))
         .map(PathBuf::from)
-        .filter(|l| !cfg!(windows) || is_protected_path(l).is_none())
-        .unwrap_or_default();
+        .filter(usable);
+    let guess = || {
+        let command = uninstaller.as_deref().unwrap_or_default();
+        if is_host_command(command) {
+            return None;
+        }
+        program_folder(&name, command)
+            .or_else(|| program_folder(&name, &text("DisplayIcon")?))
+            .map(PathBuf::from)
+            .filter(usable)
+    };
+    let (location, location_derived) = match recorded {
+        Some(location) => (location, false),
+        None => guess().map(|l| (l, true)).unwrap_or_default(),
+    };
     Some(InstalledApp {
         name,
         id: None,
         location,
+        location_derived,
         uninstaller,
         size: 0,
     })
+}
+
+/// Perintah yang menjalankan aplikasi induk (browser, Steam) untuk mencopot
+/// aplikasi di dalamnya; foldernya milik induk itu.
+#[cfg(any(windows, test))]
+fn is_host_command(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    lower.contains("--uninstall-app-id") || lower.contains("steam://")
 }
 
 /// Folder aplikasi dari baris perintah atau ikon, bila pasti bukan folder
@@ -512,8 +538,12 @@ fn program_folder(name: &str, command: &str) -> Option<String> {
     let program = windows_program(command)?;
     let mut parts = windows_parts(program);
     parts.pop()?;
+    // Pemasang bersama, misalnya milik semua edisi Visual Studio.
+    if parts.iter().any(|p| p.eq_ignore_ascii_case("installer")) {
+        return None;
+    }
     let base = install_base(&parts);
-    // "Chrome\Application\120.0.1\Installer" berada di dalam folder aplikasi.
+    // "Chrome\Application\120.0.1" berada di dalam folder aplikasi.
     while parts.last().is_some_and(|p| is_inner_folder(p)) {
         parts.pop();
     }
@@ -599,7 +629,7 @@ fn is_inner_folder(name: &str) -> bool {
     let lower = name.to_lowercase();
     matches!(
         lower.as_str(),
-        "app" | "application" | "bin" | "installer" | "resources" | "uninstall" | "uninstaller"
+        "app" | "application" | "bin" | "resources" | "uninstall" | "uninstaller"
     ) || is_version(lower.strip_prefix("app-").unwrap_or(&lower))
 }
 
@@ -718,7 +748,7 @@ fn parse_flatpak(list: &str) -> Vec<InstalledApp> {
                 .find(|p| p.is_dir())
                 .unwrap_or_default(),
             uninstaller: Some(format!("flatpak uninstall {id}")),
-            size: 0,
+            ..Default::default()
         })
         .collect()
 }
@@ -747,7 +777,7 @@ fn parse_snap(list: &str) -> Vec<InstalledApp> {
                     PathBuf::new()
                 },
                 uninstaller: Some(format!("snap remove {name}")),
-                size: 0,
+                ..Default::default()
             })
         })
         .collect()
@@ -984,7 +1014,8 @@ pub fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf> {
 /// di `apps`. Misalnya `com.google.Chrome.canary` cocok dengan Chrome sebagai
 /// turunan id, padahal milik Chrome Canary bila itu terpasang.
 ///
-/// Begitu juga isi folder milik aplikasi lain, misalnya `obsidian/Backup`.
+/// Begitu juga isi folder milik aplikasi lain, misalnya `obsidian/Backup`, dan
+/// apa pun yang memuat atau berada di dalam lokasi pemasangannya.
 pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Path) -> bool {
     let strength = |a: &InstalledApp, name: &str| {
         if !matches_name(a, name) {
@@ -994,6 +1025,13 @@ pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Pat
         let exact = squash(name) == squash(&a.name);
         Some(if exact { usize::MAX } else { usize::MAX - 1 })
     };
+    let in_location = apps
+        .iter()
+        .filter(|other| *other != app && !other.location.as_os_str().is_empty())
+        .any(|o| contains(&o.location, path) || contains(path, &o.location));
+    if in_location {
+        return true;
+    }
     let names = [Some(path), path.parent()].map(|p| p.map(file_name).unwrap_or_default());
     names.iter().any(|name| {
         let own = strength(app, name);
@@ -1003,9 +1041,49 @@ pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Pat
     })
 }
 
-/// PID proses yang programnya berada di dalam lokasi aplikasi.
+/// Yang boleh dihapus saat mencopot `app`: lokasinya dan `leftovers`. Semua
+/// penghapusan aplikasi harus lewat sini, karena lokasi hasil tebakan bisa
+/// menunjuk folder aplikasi lain.
+///
+/// Di macOS lokasinya harus berupa bundle `.app`.
+pub fn removable_paths(app: &InstalledApp, leftovers: &[PathBuf]) -> Vec<PathBuf> {
+    let is_bundle = app
+        .location
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    let own = (!app.location_derived && (is_bundle || !cfg!(target_os = "macos")))
+        .then_some(&app.location);
+    let mut seen = HashSet::new();
+    own.into_iter()
+        .chain(leftovers)
+        .filter(|p| is_protected_path(p).is_none() && seen.insert(normalize(p)))
+        .cloned()
+        .collect()
+}
+
+/// Buang lokasi tebakan yang sama dengan, atau memuat, lokasi aplikasi lain.
+fn drop_shared_guesses(apps: &mut [InstalledApp]) {
+    let locations: Vec<PathBuf> = apps.iter().map(|a| a.location.clone()).collect();
+    for (i, app) in apps
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, a)| a.location_derived)
+    {
+        let shared = locations
+            .iter()
+            .enumerate()
+            .any(|(j, l)| i != j && !l.as_os_str().is_empty() && contains(&app.location, l));
+        if shared {
+            app.location = PathBuf::new();
+            app.location_derived = false;
+        }
+    }
+}
+
+/// PID proses yang programnya berada di dalam lokasi aplikasi; kosong bila
+/// lokasinya hanya tebakan.
 pub fn app_processes(app: &InstalledApp, procs: &[ProcInfo]) -> Vec<u32> {
-    if app.location.as_os_str().is_empty() {
+    if app.location_derived || app.location.as_os_str().is_empty() {
         return Vec::new();
     }
     let location = normalize(&app.location);
@@ -1668,12 +1746,12 @@ mod tests {
         ] {
             assert_eq!(registry_location(name, key, &value), code, "{value}");
         }
-        // Uninstaller di subfolder umum atau folder versi.
+        // Ikon di subfolder umum atau folder versi.
         assert_eq!(
             registry_location(
                 "Google Chrome",
-                "UninstallString",
-                r#""C:\Program Files\Google\Chrome\Application\120.0.1\Installer\setup.exe" --uninstall"#
+                "DisplayIcon",
+                r"C:\Program Files\Google\Chrome\Application\120.0.1\chrome.exe,0"
             ),
             r"C:\Program Files\Google\Chrome"
         );
@@ -1692,6 +1770,149 @@ mod tests {
             ("UninstallString", r"C:\Program Files\Foo\u.exe"),
         ]);
         assert_eq!(app.unwrap().location, Path::new(r"C:\Program Files\Foo"));
+    }
+
+    #[test]
+    fn host_and_vendor_folders_are_never_removable() {
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let steam = r"C:\Program Files (x86)\Steam\steam.exe";
+        let vs = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe";
+        let hosts = [
+            (
+                "YouTube",
+                format!(r#""{chrome}" --profile-directory=Default --uninstall-app-id=abc"#),
+            ),
+            (
+                "Outlook (PWA)",
+                format!(r#""{edge}" --uninstall-app-id=abc"#),
+            ),
+            ("Dota 2", format!(r#""{steam}" steam://uninstall/570"#)),
+            ("Dota 2", format!("{steam} STEAM://uninstall/570")),
+            (
+                "Visual Studio Community 2022",
+                format!(r#""{vs}" uninstall --installPath x"#),
+            ),
+        ];
+        for (name, command) in &hosts {
+            // Ikonnya pun bisa menunjuk program induknya.
+            let icon = command.split('"').nth(1).unwrap_or(steam);
+            let mut values = vec![
+                ("DisplayName", *name),
+                ("UninstallString", command.as_str()),
+            ];
+            let app = registry(&values).unwrap();
+            assert_eq!(app.location, Path::new(""), "{command}");
+            assert!(removable_paths(&app, &[]).is_empty(), "{command}");
+            values.push(("DisplayIcon", icon));
+            let app = registry(&values).unwrap();
+            assert!(app.location_derived || app.location == Path::new(""));
+            assert!(removable_paths(&app, &[]).is_empty(), "{command}");
+        }
+        let foo = registry(&[
+            ("DisplayName", "Foo"),
+            (
+                "UninstallString",
+                r"C:\Program Files\Acme\Uninstall\foo.exe",
+            ),
+        ])
+        .unwrap();
+        assert!(foo.location_derived);
+        assert!(removable_paths(&foo, &[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_recorded_location_is_not_derived() {
+        let recorded = registry(&[
+            ("DisplayName", "Foo"),
+            ("InstallLocation", r"C:\Program Files\Foo"),
+        ]);
+        assert!(!recorded.unwrap().location_derived);
+        for (key, value) in [
+            ("UninstallString", r"C:\Program Files\Foo\u.exe"),
+            ("DisplayIcon", r"C:\Program Files\Foo\foo.exe,0"),
+        ] {
+            let app = registry(&[("DisplayName", "Foo"), (key, value)]).unwrap();
+            assert!(app.location_derived, "{key}");
+        }
+        assert!(
+            !registry(&[("DisplayName", "Foo")])
+                .unwrap()
+                .location_derived
+        );
+    }
+
+    #[test]
+    fn derived_locations_only_protect() {
+        let dir = root_with(&["Host.app/", "Simpanan/", "Biasa.app/"]);
+        let mut guess = app("Foo", None);
+        guess.location = dir.path().join("Host.app");
+        guess.location_derived = true;
+        let data = dir.path().join("Simpanan");
+        let leftover = std::slice::from_ref(&data);
+        assert_eq!(removable_paths(&guess, leftover), *leftover);
+        let inside = ProcInfo {
+            pid: 1001,
+            exe: Some(guess.location.join("host.exe")),
+            ..Default::default()
+        };
+        assert!(app_processes(&guess, &[inside]).is_empty());
+        assert_eq!(
+            orphans(std::slice::from_ref(&guess), &dir),
+            ["Biasa.app", "Simpanan"]
+        );
+        let other = app("Lain", None);
+        let apps = [guess.clone(), other.clone()];
+        assert!(is_claimed_by_other(&other, &apps, &guess.location));
+        assert!(is_claimed_by_other(
+            &other,
+            &apps,
+            &guess.location.join("x")
+        ));
+        assert!(is_claimed_by_other(&other, &apps, dir.path()));
+        assert!(!is_claimed_by_other(&other, &apps, &data));
+
+        let mut known = app("Biasa", None);
+        known.location = dir.path().join("Biasa.app");
+        let both = [known.location.clone(), data.clone()];
+        assert_eq!(removable_paths(&known, leftover), both);
+        assert_eq!(removable_paths(&known, &both), both);
+        assert!(removable_paths(&other, &[]).is_empty());
+        known.location = dirs::home_dir().unwrap();
+        assert!(removable_paths(&known, &[dirs::home_dir().unwrap()]).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_app_bundles_are_removable_locations() {
+        let dir = root_with(&["Folder/"]);
+        let mut folder = app("Folder", None);
+        folder.location = dir.path().join("Folder");
+        assert!(removable_paths(&folder, &[]).is_empty());
+    }
+
+    #[test]
+    fn guesses_covering_another_app_are_dropped() {
+        let at = |name: &str, location: &str, derived| InstalledApp {
+            location: location.into(),
+            location_derived: derived,
+            ..app(name, None)
+        };
+        let mut apps = [
+            at("Host", "/p/Host", false),
+            at("Sama", "/p/Host", true),
+            at("Luas", "/p", true),
+            at("Dalam", "/p/Host/sub", true),
+            at("Sendiri", "/q/Sendiri", true),
+            at("Kosong", "", false),
+        ];
+        drop_shared_guesses(&mut apps);
+        let locations: Vec<_> = apps.iter().map(|a| a.location.to_str().unwrap()).collect();
+        assert_eq!(
+            locations,
+            ["/p/Host", "", "", "/p/Host/sub", "/q/Sendiri", ""]
+        );
+        assert!(!apps[1].location_derived);
     }
 
     #[test]
