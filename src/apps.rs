@@ -522,12 +522,14 @@ fn registry_app(
     })
 }
 
-/// Perintah yang menjalankan aplikasi induk (browser, Steam) untuk mencopot
-/// aplikasi di dalamnya; foldernya milik induk itu.
-#[cfg(any(windows, test))]
+/// Perintah yang menjalankan aplikasi induk (browser, Steam) untuk membuka
+/// atau mencopot aplikasi di dalamnya; programnya milik induk itu.
+#[cfg(any(not(target_os = "macos"), test))]
 fn is_host_command(command: &str) -> bool {
     let lower = command.to_lowercase();
-    lower.contains("--uninstall-app-id") || lower.contains("steam://")
+    ["--app-id=", "--uninstall-app-id", "steam://"]
+        .iter()
+        .any(|arg| lower.contains(arg))
 }
 
 /// Folder aplikasi dari baris perintah atau ikon, bila pasti bukan folder
@@ -679,11 +681,15 @@ fn parse_desktop(id: &str, text: &str) -> Option<InstalledApp> {
             _ => {}
         }
     }
-    let location = exec_program(exec).unwrap_or_default();
+    let location = if is_host_command(exec) {
+        PathBuf::new()
+    } else {
+        exec_program(exec).unwrap_or_default()
+    };
     Some(InstalledApp {
         name: name.filter(|n| !n.is_empty())?,
         id: Some(id.to_string()),
-        // Program milik pengelola paket, atau milik browser untuk aplikasi web.
+        // Programnya milik pengelola paket.
         location_derived: !location.as_os_str().is_empty(),
         location,
         ..Default::default()
@@ -1952,18 +1958,39 @@ mod tests {
 
     #[test]
     fn desktop_exec_is_never_removable() {
-        let chrome = "/opt/google/chrome/google-chrome";
-        let text = format!(
-            "[Desktop Entry]\nType=Application\nName=YouTube\n\
-             Exec={chrome} --profile-directory=Default --app-id=abc\n"
-        );
-        let pwa = parse_desktop("chrome-abc-Default", &text).unwrap();
-        assert_eq!(pwa.location, Path::new(chrome));
+        let text = "[Desktop Entry]\nName=Foo\nExec=/opt/foo/foo %U\n";
+        let foo = parse_desktop("foo", text).unwrap();
+        assert_eq!(foo.location, Path::new("/opt/foo/foo"));
         // Di macOS lokasi non-bundle memang ditolak, jadi periksa tandanya juga.
-        assert!(pwa.location_derived);
-        assert!(removable_paths(&pwa, &[]).is_empty());
+        assert!(foo.location_derived);
+        assert!(removable_paths(&foo, &[]).is_empty());
         let unknown = parse_desktop("x", "[Desktop Entry]\nName=X\nExec=env foo\n").unwrap();
         assert!(!unknown.location_derived);
+    }
+
+    /// Aplikasi web dan game Steam berjalan di dalam program induknya.
+    #[test]
+    fn hosted_desktop_apps_have_no_location() {
+        for (program, args) in [
+            ("/usr/bin/chromium", "--app-id=abc"),
+            (
+                "/opt/google/chrome/google-chrome",
+                "--profile-directory=Default --app-id=abc",
+            ),
+            ("/usr/games/steam-run", "steam://rungameid/570"),
+        ] {
+            let text = format!("[Desktop Entry]\nName=YouTube\nExec={program} {args}\n");
+            let hosted = parse_desktop("chrome-abc-Default", &text).unwrap();
+            assert_eq!(hosted.location, Path::new(""), "{program}");
+            assert!(!hosted.location_derived);
+            let host = ProcInfo {
+                pid: 1001,
+                exe: Some(program.into()),
+                ..Default::default()
+            };
+            assert!(app_processes(&hosted, &[host]).is_empty());
+            assert!(removable_paths(&hosted, &[]).is_empty());
+        }
     }
 
     #[test]
