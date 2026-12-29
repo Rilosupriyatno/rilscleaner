@@ -29,6 +29,19 @@ pub(crate) fn output_of(program: &str, args: &[&str], timeout: Duration) -> Opti
     success.then_some(output)
 }
 
+/// Di Windows, cegah jendela konsol muncul saat aplikasi GUI menjalankan
+/// perintah.
+pub(crate) fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 /// Seperti `output_of`, tetapi keluaran perintah yang gagal ikut dikembalikan
 /// bersama tanda berhasil atau tidaknya.
 pub(crate) fn output_with_status(
@@ -43,12 +56,7 @@ pub(crate) fn output_with_status(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut command);
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();

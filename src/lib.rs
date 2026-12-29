@@ -8,4 +8,5 @@ pub mod ports;
 pub mod procs;
 pub mod remove;
 pub mod safety;
+pub mod tailscale;
 pub mod util;
