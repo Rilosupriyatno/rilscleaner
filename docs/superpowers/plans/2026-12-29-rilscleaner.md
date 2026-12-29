@@ -241,6 +241,46 @@ assert!(is_protected_process(4242, "node").is_none());
 - [ ] **Step 4:** `cargo test apps` → PASS.
 - [ ] **Step 5:** Commit `feat: daftar aplikasi & pencarian sisa`.
 
+### Task 6b: artifacts (artefak build yang bisa dibuat ulang)
+
+**Files:** Create `src/artifacts.rs`; Modify `src/lib.rs`
+
+**Interfaces:**
+- Consumes: `remove::path_size`, `procs::ProcInfo`
+- Produces:
+  - `enum ArtifactKind { CargoTarget, NodeModules, PythonVenv, PyCache, ToolCache /* .pytest_cache, .mypy_cache, .turbo, .next */, GradleBuild, GlobalCache }` + `fn label(&self) -> &'static str` (Indonesia, mis. "Build Rust (target)")
+  - `struct Artifact { pub path: PathBuf, pub kind: ArtifactKind, pub project: PathBuf, pub size: u64, pub last_used: Option<SystemTime>, pub in_use: bool }`
+  - `fn classify_dir(dir: &Path) -> Option<ArtifactKind>` (murni terhadap isi FS: cek nama + penanda sibling/isi sesuai spec §4)
+  - `fn find_artifacts(root: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Vec<Artifact>` — tidak mengikuti symlink, tidak masuk ke artefak yang ditemukan, urut ukuran terbesar
+  - `fn global_caches() -> Vec<Artifact>` — hanya yang ada
+  - `fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo])` — `in_use` bila exe atau cmd proses mengandung path `project`
+
+- [ ] **Step 1: Test (tempdir):**
+  - `cargo_target_needs_manifest`: `a/target` + `a/Cargo.toml` → CargoTarget; `b/target` tanpa Cargo.toml → None.
+  - `node_modules_needs_package_json`, `venv_needs_pyvenv_cfg`, `pycache_always`, `gradle_build_needs_build_gradle`.
+  - `does_not_descend_into_artifact`: `a/node_modules/x/node_modules` (+package.json di keduanya) → hanya satu hasil.
+  - `size_and_sort`: dua artefak dengan file sparse 3 MB dan 1 MB → urutan terbesar dulu, ukuran benar.
+  - `in_use_marks_running_project`: ProcInfo dengan exe `<a>/target/debug/app` → artefak `a/target` in_use; yang lain tidak.
+  - `symlink_not_followed`: symlink ke folder berisi artefak → tidak dihitung.
+- [ ] **Step 2:** `cargo test artifacts` → FAIL. **Step 3:** implementasi. **Step 4:** PASS + cross check.
+- [ ] **Step 5:** Commit `feat: deteksi artefak build`.
+
+### Task 6c: tailscale (kirim file lewat Taildrop)
+
+**Files:** Create `src/tailscale.rs`; Modify `src/lib.rs`
+
+**Interfaces:**
+- Consumes: `util::output_of`
+- Produces:
+  - `fn tailscale_bin() -> Option<PathBuf>` — urutan: PATH, `/usr/local/bin/tailscale`, `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `C:\Program Files\Tailscale\tailscale.exe`, `/usr/bin/tailscale`
+  - `struct Peer { pub name: String, pub dns_name: String, pub os: String, pub online: bool }`
+  - `fn parse_status(json: &str) -> anyhow::Result<Vec<Peer>>` (murni; dari `Peer` map: `HostName`, `DNSName` tanpa titik akhir, `OS`, `Online`; diri sendiri dikecualikan; urut online dulu lalu nama)
+  - `fn peers() -> anyhow::Result<Vec<Peer>>` (`tailscale status --json`, timeout 5 s)
+  - `fn send_file(path: &Path, peer: &Peer, cancel: &AtomicBool) -> anyhow::Result<()>` — argv `file cp -- <path> <dns_name atau name>:`, tanpa shell, tanpa timeout (file besar) tetapi polling `cancel` tiap 200 ms dan kill+wait child bila dibatalkan; error memuat stderr tailscale; tolak folder dengan error "hanya file yang bisa dikirim".
+- [ ] **Step 1: Test:** `parse_status_fixture` (fixture JSON dengan Self + 3 peer, satu offline) → 3 peer, self tidak ada, offline di akhir; `send_rejects_directory` (tempdir); `send_cancel_kills_child` memakai fungsi internal `send_with(bin: &Path, ...)` dengan bin = skrip palsu `sleep 30` → kembali Err "dibatalkan" < 2 s. Jangan pernah mengirim file sungguhan dalam test.
+- [ ] **Step 2–4:** FAIL → implementasi → PASS + cross check.
+- [ ] **Step 5:** Commit `feat: kirim file lewat Tailscale`.
+
 ### Task 7: GUI shell + Monitor
 
 **Files:** Create `src/gui/mod.rs`, `src/gui/monitor.rs`; Modify `src/main.rs`, `src/lib.rs`
@@ -259,11 +299,12 @@ assert!(is_protected_process(4242, "node").is_none());
 **Files:** Create `src/gui/uninstall.rs`, `src/gui/files.rs`; Modify `src/gui/mod.rs`
 
 **Interfaces:**
-- Consumes: `apps::*`, `files::*`, `remove::*`, `procs::kill_process`, `gui::Confirm`
+- Consumes: `apps::*`, `files::*`, `artifacts::*`, `tailscale::*`, `remove::*`, `procs::kill_process`, `gui::Confirm`
 
 - [ ] **Step 1: Uninstaller.** Kiri: daftar aplikasi + cari + ukuran (dihitung bertahap di latar). Kanan: detail aplikasi — lokasi, proses berjalan, checklist sisa (path + ukuran, semua tercentang). Tombol "Hapus Paksa" → `Confirm` (jumlah item, total ukuran, proses yang akan dihentikan, centang "hapus permanen") → kill semua `app_processes` → `remove_paths` (lokasi aplikasi + sisa yang dicentang) → bila ada `failed` karena izin, tawarkan "Coba dengan izin admin" → `remove_paths_elevated`. Di atas daftar aplikasi ada entri khusus **"Sisa Yatim (aplikasi sudah terhapus)"** → panel kanan menampilkan `find_orphan_leftovers` (path, ukuran, terakhir diubah), semuanya **tidak tercentang** secara bawaan, dengan tombol "Hapus terpilih" → `Confirm` → `remove_paths`. Windows: bila `uninstaller` ada, jalankan dulu uninstaller resmi (tunggu sampai selesai), lalu bersihkan sisa. Ringkasan di akhir: dibebaskan X, gagal Y.
 - [ ] **Step 2: File Besar.** Pemilih folder (bawaan: home; tombol pintas Downloads, /tmp atau %TEMP%, Development), slider ukuran minimum (100 MB–10 GB, bawaan 500 MB), Scan/Batal + progress jumlah file; tabel (path, ukuran, diubah, "dipakai oleh: node (1234)") dengan checkbox; "Tampilkan di Finder/Explorer"; "Hapus Paksa terpilih" → `Confirm` → kill pemakai file → `remove_paths`. Kolom Jenis + badge "tersembunyi" (ikon 👁‍🗨), chip filter "Hanya tersembunyi" dan per jenis. Sakelar mode di atas: **File Besar | File Lama | Duplikat**. File Lama = `scan_large` dengan `older_than_days` (slider 30–1095 hari, bawaan 180) dan min 10 MB, kolom "terakhir dipakai". Mode Duplikat menampilkan grup yang bisa dibuka-tutup (ukuran × jumlah salinan, "terbuang X"), salinan terlama ditandai "asli" dan tidak tercentang; tombol hapus memanggil `validate_selection` dulu, dan bila gagal tombol nonaktif disertai alasan.
 - [ ] **Step 3: Verifikasi:** `cargo build` tanpa warning; buat `~/rilscleaner-test/big.bin` 600 MB dan tahan terbuka (`tail -f big.bin &`) → scan menampilkan file itu dengan "dipakai oleh: tail"; Hapus Paksa menghentikan tail dan memindahkan file ke Trash. Uninstall aplikasi dummy (`/Applications/Dummy.app` + `~/Library/Caches/com.example.dummy`) → keduanya hilang. Ambil screenshot.
+- [ ] **Step 3b: Artefak Build & Tailscale.** Sakelar mode tab File Besar menjadi **File Besar | File Lama | Duplikat | Artefak Build**. Artefak Build: `find_artifacts` (folder pilihan, bawaan `~/Development` bila ada, else home) + `global_caches()`, dikelompokkan per proyek, `mark_in_use` dengan snapshot proses terakhir; yang in_use tidak tercentang + label "sedang dipakai"; mode hapus bawaan **Permanen** di mode ini (sakelar Trash tetap ada) → `Confirm` → `remove_paths`. Tombol "Kirim ke perangkat…" (mode File Besar/File Lama, file terpilih saja) → dialog daftar `peers()` (offline abu-abu), checkbox "hapus setelah terkirim" (bawaan mati) → thread latar per file dengan progres & Batal; sukses + checkbox → `Confirm` → `remove_paths`. Bila `tailscale_bin()` None → tombol nonaktif dengan tooltip "Tailscale tidak ditemukan".
 - [ ] **Step 4:** Commit `feat: tab Uninstaller & File Besar`.
 
 ### Task 9: Ikon, installer, README

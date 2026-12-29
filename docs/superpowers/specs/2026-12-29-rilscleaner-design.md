@@ -47,6 +47,22 @@ proses yang tertinggal, tanpa takut merusak sistem.
    - Filter cepat "Sisa agent" = yatim ∪ (latar belakang & listen port & proses dev seperti
      node/python/cargo/deno/bun/java).
 
+4. **Artefak Build** (permintaan user, 2026-12-29) — mode di tab File Besar yang mencari folder
+   yang bisa dibuat ulang kapan saja: `target/` (ada `Cargo.toml` di sebelahnya), `node_modules/`
+   (ada `package.json`), `.venv`/`venv` (berisi `pyvenv.cfg`), `__pycache__`, `.pytest_cache`,
+   `.mypy_cache`, `.next`, `.turbo`, `.gradle`, `build/` (ada `build.gradle*`). Ditambah cache
+   global: `~/.cargo/registry`, `~/.npm/_cacache`, cache pip, `~/.gradle/caches`. Dikelompokkan per
+   proyek: jenis, ukuran, terakhir dipakai. Karena bisa dibuat ulang, bawaan mode ini **hapus
+   permanen** (Trash tidak membebaskan ruang) — sakelar Trash tetap ada. Artefak dari proyek yang
+   prosesnya sedang berjalan (exe/cwd di dalam proyek) diberi label "sedang dipakai" dan tidak
+   tercentang. Pemindai tidak masuk ke dalam artefak yang sudah ditemukan.
+5. **Kirim lewat Tailscale** (permintaan user, 2026-12-29) — di tab File Besar/File Lama, tombol
+   "Kirim ke perangkat…" untuk file terpilih (file saja, bukan folder): memakai Taildrop
+   (`tailscale file cp -- <file> <perangkat>:`), daftar perangkat dari `tailscale status --json`
+   (hanya yang online bisa dipilih). Progres & batal per file. Opsi **"hapus setelah terkirim"**,
+   bawaan mati; bila dinyalakan, file baru dihapus (lewat alur hapus biasa) setelah transfer
+   sukses. Bila CLI tailscale tidak ditemukan, tombol nonaktif dengan penjelasan.
+
 ## Bukan tujuan
 
 - Antivirus/deteksi malware, optimasi registry, "RAM booster", jadwal otomatis, pembersih browser.
