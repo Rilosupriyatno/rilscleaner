@@ -19,6 +19,7 @@ nvidia = ["dep:nvml-wrapper"]
 
 [dependencies]
 anyhow = "1.0.105"
+blake3 = "1.8.9"
 dirs = "7.0.0"
 eframe = "0.29"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
@@ -35,6 +36,7 @@ plist = "1.10.3"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_System_RestartManager",
     "Win32_System_Threading",

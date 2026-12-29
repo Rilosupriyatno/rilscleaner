@@ -1,11 +1,14 @@
 //! Pemindai file besar atau lama, dan proses yang sedang membuka sebuah file.
 
 use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use walkdir::WalkDir;
+
+use crate::identify::{FileKind, is_hidden, kind_of};
 
 /// Ukuran minimum bawaan untuk file besar.
 pub const DEFAULT_MIN_BYTES: u64 = 500 * 1024 * 1024;
@@ -21,6 +24,9 @@ pub struct BigFile {
     pub modified: Option<SystemTime>,
     /// Yang terbaru dari waktu diubah dan waktu dibaca.
     pub last_used: Option<SystemTime>,
+    /// File atau foldernya tersembunyi, dihitung dari folder yang dipindai.
+    pub hidden: bool,
+    pub kind: FileKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,49 +54,66 @@ pub fn scan_large(
     progress: &dyn Fn(u64),
 ) -> ScanResult {
     let now = SystemTime::now();
-    let mut result = ScanResult::default();
-    let walk = WalkDir::new(root)
-        .follow_links(false)
-        .same_file_system(true);
-    for (entry, count) in walk.into_iter().zip(1u64..) {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if count.is_multiple_of(1000) {
-            progress(count);
-        }
-        let Ok(entry) = entry else {
-            result.skipped += 1;
-            continue;
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(meta) = entry.path().symlink_metadata() else {
-            result.skipped += 1;
-            continue;
-        };
-        if !meta.is_file() || meta.len() < filter.min_bytes {
-            continue;
+    let mut files = Vec::new();
+    let (_, skipped) = walk_files(root, cancel, progress, |path, meta| {
+        if meta.len() < filter.min_bytes {
+            return;
         }
         let modified = meta.modified().ok();
         let last_used = modified.max(meta.accessed().ok());
         if let Some(days) = filter.older_than_days
             && !is_older_than(last_used, now, days)
         {
-            continue;
+            return;
         }
-        result.files.push(BigFile {
-            path: entry.into_path(),
+        files.push(BigFile {
+            hidden: is_hidden(&path, root),
+            kind: kind_of(&path),
+            path,
             size: meta.len(),
             modified,
             last_used,
         });
+    });
+    files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    ScanResult { files, skipped }
+}
+
+/// Memanggil `on_file` untuk tiap file biasa di bawah `root` tanpa mengikuti
+/// symlink atau pindah ke disk lain. Hasilnya jumlah entri yang diperiksa dan
+/// jumlah yang tidak bisa dibaca.
+pub(crate) fn walk_files(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+    mut on_file: impl FnMut(PathBuf, &Metadata),
+) -> (u64, usize) {
+    let (mut count, mut skipped) = (0u64, 0);
+    let walk = WalkDir::new(root)
+        .follow_links(false)
+        .same_file_system(true);
+    for entry in walk {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        count += 1;
+        if count.is_multiple_of(1000) {
+            progress(count);
+        }
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        match entry.path().symlink_metadata() {
+            Ok(meta) if meta.is_file() => on_file(entry.into_path(), &meta),
+            Ok(_) => {}
+            Err(_) => skipped += 1,
+        }
     }
-    result
-        .files
-        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    result
+    (count, skipped)
 }
 
 /// Waktu yang tidak diketahui atau di masa depan tidak dianggap lama.
@@ -342,6 +365,19 @@ mod tests {
         sparse(&in_dir, 2 * MB);
         sparse(&dotfile, MB);
         assert_eq!(paths(&scan(dir.path(), None)), [in_dir, dotfile]);
+    }
+
+    #[test]
+    fn marks_hidden_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        sparse(&dir.path().join(".cache/a.mp4"), 2 * MB);
+        sparse(&dir.path().join("target/b"), MB);
+        let files = scan(dir.path(), None).files;
+        let marks: Vec<_> = files.iter().map(|f| (f.hidden, f.kind)).collect();
+        assert_eq!(
+            marks,
+            [(true, FileKind::Video), (false, FileKind::BuildArtifact)]
+        );
     }
 
     #[cfg(unix)]

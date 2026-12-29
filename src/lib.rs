@@ -1,5 +1,7 @@
+pub mod dupes;
 pub mod files;
 pub mod gpu;
+pub mod identify;
 pub mod ports;
 pub mod procs;
 pub mod remove;
