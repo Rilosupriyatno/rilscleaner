@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::SystemTime;
 
 use crate::files::walk_files;
+use crate::safety::{follows_final_link, normalize, resolve};
 
 /// Bagian awal file yang dibandingkan lebih dulu, sekaligus besar sekali baca.
 const PREFIX_BYTES: usize = 64 * 1024;
@@ -227,7 +228,12 @@ fn hash_file(
     let mut hasher = blake3::Hasher::new();
     while !cancel.load(Ordering::Relaxed) {
         match reader.read(buffer) {
-            Ok(0) => return (hasher.count() == file.size.min(limit)).then(|| hasher.finalize()),
+            Ok(0) => {
+                // Pertambahan di luar `limit` hanya terlihat dari panjangnya.
+                let length = reader.get_ref().metadata().ok()?.len();
+                let complete = length == file.size && hasher.count() == file.size.min(limit);
+                return complete.then(|| hasher.finalize());
+            }
             Ok(count) => {
                 hasher.update(&buffer[..count]);
             }
@@ -239,9 +245,23 @@ fn hash_file(
 }
 
 /// Memastikan tiap grup menyisakan minimal satu salinan. Salinan di dalam
-/// folder yang dipilih ikut dihitung terpilih.
+/// folder yang dipilih ikut dihitung terpilih, dan path dibandingkan dalam
+/// bentuk asli sehingga cara penulisannya tidak berpengaruh.
 pub fn validate_selection(groups: &[DupeGroup], selected: &HashSet<PathBuf>) -> Result<(), String> {
-    let is_selected = |file: &PathBuf| file.ancestors().any(|part| selected.contains(part));
+    let mut deleted = HashSet::new();
+    for path in selected {
+        // Bentuk tertulis dipakai untuk salinan yang sudah tidak ada.
+        deleted.insert(normalize(path));
+        deleted.extend(resolve(path).map(|real| normalize(&real)));
+        if follows_final_link(path) {
+            deleted.extend(path.canonicalize().ok().map(|real| normalize(&real)));
+        }
+    }
+    let is_selected = |file: &PathBuf| {
+        let file = normalize(resolve(file).as_deref().unwrap_or(file));
+        let mut parts = Path::new(&file).ancestors();
+        parts.any(|part| part.to_str().is_some_and(|part| deleted.contains(part)))
+    };
     for group in groups {
         if let Some(first) = group.files.first()
             && group.files.iter().all(is_selected)
@@ -441,6 +461,94 @@ mod tests {
         let groups = [group(&["a/1", "b/1"])];
         assert!(validate_selection(&groups, &select(&["a", "b/1"])).is_err());
         assert!(validate_selection(&groups, &select(&["a"])).is_ok());
+    }
+
+    /// Folder `Dir` berisi `a` dan `b`, beserta grup dari keduanya.
+    fn real_group() -> (tempfile::TempDir, PathBuf, [DupeGroup; 1]) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Dir");
+        for name in ["a", "b"] {
+            write(&dir.join(name), b"isi", 0);
+        }
+        let mut group = group(&[]);
+        group.files = vec![dir.join("a"), dir.join("b")];
+        (root, dir, [group])
+    }
+
+    #[test]
+    fn validate_sees_through_parent_dir_components() {
+        let (_root, dir, groups) = real_group();
+        let other = dir.join("../Dir/a");
+        assert!(validate_selection(&groups, &[other.clone()].into()).is_ok());
+        assert!(validate_selection(&groups, &[other, dir.join("b")].into()).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn validate_ignores_case_where_the_system_does() {
+        let (root, dir, groups) = real_group();
+        let other = root.path().join("dir/A");
+        assert!(validate_selection(&groups, &[other.clone()].into()).is_ok());
+        assert!(validate_selection(&groups, &[other, dir.join("b")].into()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_sees_through_symlinked_parent() {
+        let (root, dir, mut groups) = real_group();
+        let link = root.path().join("ln");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let selected = [link.join("a"), dir.join("b")].into();
+        assert!(validate_selection(&groups, &selected).is_err());
+
+        // Kebalikannya: folder yang dipindai adalah link-nya.
+        groups[0].files = vec![link.join("a"), link.join("b")];
+        assert!(validate_selection(&groups, &[dir.clone()].into()).is_err());
+    }
+
+    /// Menghapus symlink tidak menghapus targetnya, kecuali ditulis "link/".
+    #[cfg(unix)]
+    #[test]
+    fn validate_does_not_follow_final_symlink() {
+        let (root, dir, mut groups) = real_group();
+        let (to_file, to_dir) = (root.path().join("ln-a"), root.path().join("ln"));
+        std::os::unix::fs::symlink(dir.join("a"), &to_file).unwrap();
+        std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+        let selected = [to_file, dir.join("b")].into();
+        assert!(validate_selection(&groups, &selected).is_ok());
+        assert!(validate_selection(&groups, &[to_dir.join("")].into()).is_err());
+
+        groups[0].files = vec![to_dir.join("a"), to_dir.join("b")];
+        assert!(validate_selection(&groups, &[to_dir].into()).is_ok());
+    }
+
+    /// Salinan yang sudah hilang tetap terhitung di dalam folder terpilih.
+    #[test]
+    fn validate_matches_vanished_file_in_selected_folder() {
+        let (_root, dir, groups) = real_group();
+        fs::remove_file(dir.join("a")).unwrap();
+        assert!(validate_selection(&groups, &[dir].into()).is_err());
+    }
+
+    /// File yang bertambah setelah didata tidak boleh dianggap sudah terbaca
+    /// seluruhnya hanya karena bagian awalnya cocok.
+    #[test]
+    fn grown_file_is_not_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let hash = |actual: usize| {
+            write(&path, &vec![1; actual], 0);
+            let file = Candidate {
+                path: path.clone(),
+                size: PREFIX_BYTES as u64,
+                modified: None,
+            };
+            let mut buffer = vec![0; PREFIX_BYTES];
+            let limit = PREFIX_BYTES as u64;
+            hash_file(&file, limit, &mut buffer, &AtomicBool::new(false))
+        };
+        assert!(hash(PREFIX_BYTES).is_some());
+        assert_eq!(hash(PREFIX_BYTES + 1), None);
     }
 
     #[test]

@@ -108,7 +108,9 @@ pub fn is_protected_path(p: &Path) -> Option<&'static str> {
     })
 }
 
-fn follows_final_link(p: &Path) -> bool {
+/// Apakah penulisan `p` ("link/" atau "link/.") membuat symlink di komponen
+/// terakhir diikuti.
+pub(crate) fn follows_final_link(p: &Path) -> bool {
     let raw = p.as_os_str().as_encoded_bytes();
     let separator = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
     let raw = raw.strip_suffix(b".").unwrap_or(raw);
@@ -116,7 +118,7 @@ fn follows_final_link(p: &Path) -> bool {
 }
 
 /// Bentuk asli `p` tanpa mengikuti symlink di komponen terakhir.
-fn resolve(p: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(p: &Path) -> Option<PathBuf> {
     // `components()` membuang "/" di akhir yang akan membuat symlink diikuti.
     let p: PathBuf = p.components().collect();
     if p.symlink_metadata().ok()?.is_symlink() {
@@ -128,7 +130,7 @@ fn resolve(p: &Path) -> Option<PathBuf> {
 
 /// Samakan bentuk path: pemisah "/", tanpa awalan verbatim Windows, tanpa "/"
 /// berlebih, dan huruf kecil di OS yang tidak membedakan besar-kecil huruf.
-fn normalize(p: &Path) -> String {
+pub(crate) fn normalize(p: &Path) -> String {
     let mut s = p.to_string_lossy().into_owned();
     if cfg!(windows) {
         s = s.replace('\\', "/");
