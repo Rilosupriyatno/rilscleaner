@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 use crate::identify::{FileKind, is_hidden, kind_of};
+use crate::safety::{in_trash, is_trash_dir};
 
 /// Ukuran minimum bawaan untuk file besar.
 pub const DEFAULT_MIN_BYTES: u64 = 500 * 1024 * 1024;
@@ -80,7 +81,7 @@ pub fn scan_large(
 }
 
 /// Memanggil `on_file` untuk tiap file biasa di bawah `root` tanpa mengikuti
-/// symlink atau pindah ke disk lain. Hasilnya jumlah entri yang diperiksa dan
+/// symlink, pindah ke disk lain, atau masuk ke folder Trash. Hasilnya jumlah entri yang diperiksa dan
 /// jumlah yang tidak bisa dibaca.
 pub(crate) fn walk_files(
     root: &Path,
@@ -89,9 +90,14 @@ pub(crate) fn walk_files(
     mut on_file: impl FnMut(PathBuf, &Metadata),
 ) -> (u64, usize) {
     let (mut count, mut skipped) = (0u64, 0);
+    if in_trash(root) {
+        return (count, skipped);
+    }
     let walk = WalkDir::new(root)
         .follow_links(false)
-        .same_file_system(true);
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(|entry| !(entry.file_type().is_dir() && is_trash_dir(entry.path())));
     for entry in walk {
         if cancel.load(Ordering::Relaxed) {
             break;

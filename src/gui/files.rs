@@ -11,14 +11,14 @@ use super::uninstall::{danger_button, date_cell};
 use super::{AMBER, Confirm, DIM, TEAL, TEXT, Toast, ToastKind};
 use crate::artifacts::{
     Artifact, ArtifactKind, agent_leftovers, classify_dir, find_artifacts, global_caches,
-    mark_in_use, mark_opened,
+    is_clearly_abandoned, mark_in_use, mark_opened,
 };
 use crate::dupes::{DupeGroup, find_duplicates, unsafe_deletions, validate_selection};
 use crate::files::{
     DEFAULT_MIN_BYTES, OLD_DEFAULT_DAYS, OLD_DEFAULT_MIN_BYTES, ScanFilter, openers, scan_large,
 };
 use crate::identify::{FileKind, is_hidden, kind_of};
-use crate::safety::normalize;
+use crate::safety::{inside, normalize, resolve};
 use crate::util::{human_size, reveal};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +93,8 @@ struct Item {
     checked: bool,
     /// Salinan duplikat yang paling lama.
     original: bool,
+    /// Duplikat di folder yang diatur aplikasi; tidak dipilih otomatis.
+    managed: bool,
     openers: Vec<(u32, String)>,
     artifact: Option<Artifact>,
 }
@@ -109,6 +111,7 @@ impl Item {
             group: 0,
             checked: false,
             original: false,
+            managed: false,
             openers: Vec::new(),
             artifact: None,
         }
@@ -232,8 +235,47 @@ impl Page {
 fn default_choice(item: &Item, home: Option<&Path>) -> bool {
     match &item.artifact {
         Some(art) => preselect(art, home),
-        None => !item.original,
+        // Hanya mode Duplikat yang punya pilihan bawaan untuk file.
+        None => !item.original && !item.managed,
     }
+}
+
+/// `path` di dalam folder yang isinya diatur aplikasi atau alat: data aplikasi,
+/// folder tersembunyi, dependensi, bundel aplikasi, atau pustaka foto. Salinan
+/// di sana biasanya memang dibutuhkan, jadi user harus memilihnya sendiri.
+fn in_managed_folder(path: &Path, home: Option<&Path>) -> bool {
+    const BUNDLES: &[&str] = &[
+        ".app",
+        ".photoslibrary",
+        ".photolibrary",
+        ".migratedphotolibrary",
+        ".aplibrary",
+        ".lrlibrary",
+        ".lrdata",
+    ];
+    let Some(home) = home else {
+        return true;
+    };
+    let homes = [Some(home.to_path_buf()), resolve(home)];
+    let app_data: Vec<String> = homes
+        .iter()
+        .flatten()
+        .flat_map(|home| ["Library", "AppData"].map(|name| normalize(&home.join(name))))
+        .collect();
+    [Some(path.to_path_buf()), resolve(path)]
+        .iter()
+        .flatten()
+        .any(|path| {
+            let text = normalize(path);
+            app_data.iter().any(|dir| inside(&text, dir))
+                || path.ancestors().skip(1).any(|dir| {
+                    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                    let name = name.to_lowercase();
+                    name.starts_with('.')
+                        || name == "node_modules"
+                        || BUNDLES.iter().any(|end| name.ends_with(end))
+                })
+        })
 }
 
 /// Cache alat di folder tersembunyi home (mis. `~/.npm`) dan cache global
@@ -244,10 +286,13 @@ fn preselect(art: &Artifact, home: Option<&Path>) -> bool {
         path.strip_prefix(&home)
             .is_some_and(|rest| rest.starts_with("/."))
     });
-    !art.in_use && art.kind != ArtifactKind::GlobalCache && !in_hidden_home
+    !art.in_use
+        && art.kind != ArtifactKind::GlobalCache
+        && !in_hidden_home
+        && is_clearly_abandoned(art, std::time::SystemTime::now())
 }
 
-fn dupe_page(dupes: Vec<DupeGroup>, root: &Path) -> Page {
+fn dupe_page(dupes: Vec<DupeGroup>, root: &Path, home: Option<&Path>) -> Page {
     let mut items = Vec::new();
     for (group, dupe) in dupes.iter().enumerate() {
         for (i, path) in dupe.files.iter().enumerate() {
@@ -255,7 +300,8 @@ fn dupe_page(dupes: Vec<DupeGroup>, root: &Path) -> Page {
             item.time = stamp(path).and_then(|(_, modified)| modified);
             item.group = group;
             item.original = i == 0;
-            item.checked = i > 0;
+            item.managed = in_managed_folder(path, home);
+            item.checked = default_choice(&item, home);
             items.push(item);
         }
     }
@@ -303,6 +349,7 @@ fn artifact_page(arts: Vec<Artifact>, home: Option<&Path>) -> Page {
             group: numbers[&art.project],
             checked: preselect(&art, home),
             original: false,
+            managed: false,
             openers: Vec::new(),
             artifact: Some(art),
         })
@@ -347,6 +394,7 @@ fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
             group: 0,
             checked: false,
             original: false,
+            managed: false,
             openers: Vec::new(),
             artifact: None,
         });
@@ -365,7 +413,11 @@ fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
             min_bytes: OLD_DEFAULT_MIN_BYTES,
             older_than_days: Some(request.days),
         }),
-        Mode::Dupes => dupe_page(find_duplicates(root, DUPE_MIN_BYTES, cancel, &step), root),
+        Mode::Dupes => dupe_page(
+            find_duplicates(root, DUPE_MIN_BYTES, cancel, &step),
+            root,
+            home.as_deref(),
+        ),
         Mode::Build => {
             let mut arts = find_artifacts(root, cancel, &step);
             let mut seen: HashSet<PathBuf> = arts.iter().map(|a| a.path.clone()).collect();
@@ -479,7 +531,7 @@ fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
         batches: vec![arts.iter().map(|a| (a.path.clone(), a.size)).collect()],
         kills: Vec::new(),
         untouched: Vec::new(),
-        permanent: true,
+        permanent: false,
         guard: artifact_guard(mode, arts, agent_leftovers),
     }))
 }
@@ -509,7 +561,8 @@ struct Chosen {
     group: usize,
 }
 
-/// Menolak yang bukan file biasa lagi atau berubah sejak `stamps` dicatat.
+/// Menolak yang bukan file biasa lagi, berubah sejak `stamps` dicatat, atau
+/// tidak tercatat di sana.
 fn unchanged_guard(stamps: HashMap<PathBuf, Stamp>) -> Guard {
     Arc::new(move |paths| {
         paths
@@ -517,8 +570,8 @@ fn unchanged_guard(stamps: HashMap<PathBuf, Stamp>) -> Guard {
             .filter_map(|path| {
                 let reason = match (stamp(path), stamps.get(path)) {
                     (None, _) => "sudah hilang atau bukan file biasa",
-                    (Some(now), Some(before)) if now != *before => "berubah sejak dipilih",
-                    _ => return None,
+                    (Some(now), Some(before)) if now == *before => return None,
+                    _ => "berubah sejak dipilih",
                 };
                 Some((path.clone(), reason.to_string()))
             })
@@ -543,7 +596,8 @@ fn prepare_files(chosen: Vec<Chosen>, dupes: Vec<DupeGroup>) -> Step {
     let (kills, untouched) = kills_for(&openers(&paths), &processes(), asked_at);
     let stamps = chosen
         .iter()
-        .filter_map(|c| Some((c.path.clone(), c.stamp?)))
+        // Tanpa catatan saat dipindai (mode File Besar), keadaan sekarang yang dicatat.
+        .filter_map(|c| Some((c.path.clone(), c.stamp.or_else(|| stamp(&c.path))?)))
         .collect();
     let mut batches: Vec<Vec<(PathBuf, u64)>> = Vec::new();
     let guard = if dupes.is_empty() {
@@ -1156,7 +1210,8 @@ mod tests {
 
     /// Dua grup: tiga salinan `a*` dan dua salinan `b*`.
     fn dupes() -> (tempfile::TempDir, Page) {
-        let dir = tempfile::tempdir().unwrap();
+        // Nama bawaan tempfile diawali titik, sehingga dianggap tersembunyi.
+        let dir = tempfile::Builder::new().prefix("uji").tempdir().unwrap();
         for (name, text) in [
             ("a1", "aa"),
             ("a2", "aa"),
@@ -1167,7 +1222,7 @@ mod tests {
             write(dir.path().join(name), text).unwrap();
         }
         let groups = find_duplicates(dir.path(), 1, &AtomicBool::new(false), &|_| {});
-        let page = dupe_page(groups, dir.path());
+        let page = dupe_page(groups, dir.path(), Some(Path::new("/home/saya")));
         assert_eq!((page.items.len(), page.groups.len()), (5, 2));
         (dir, page)
     }
@@ -1260,7 +1315,11 @@ mod tests {
             |path: &str, kind, in_use| preselect(&art(Path::new(path), kind, in_use), Some(home));
         use ArtifactKind::*;
         assert!(check("/home/saya/dev/app/target", CargoTarget, false));
-        assert!(check("/tmp/claude-1/s/123/scratchpad", AgentScratch, false));
+        assert!(!check(
+            "/tmp/claude-1/s/123/scratchpad",
+            AgentScratch,
+            false
+        ));
         assert!(!check("/home/saya/dev/app/target", CargoTarget, true));
         assert!(!check(
             "/home/saya/.npm/_npx/1/node_modules",
@@ -1316,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn artifacts_default_to_permanent_and_files_to_trash() {
+    fn artifacts_and_files_default_to_trash() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -1325,7 +1384,7 @@ mod tests {
         let Step::Ask(ask) = prepare_artifacts(Mode::Build, arts) else {
             panic!("harus bertanya");
         };
-        assert_eq!(ask.permanent, Some(true));
+        assert_eq!(ask.permanent, Some(false));
         let file = dir.path().join("Cargo.toml");
         let chosen = Chosen {
             path: file,
@@ -1341,6 +1400,80 @@ mod tests {
     }
 
     #[test]
+    fn agent_leftovers_need_a_day_of_silence_to_be_preselected() {
+        let now = std::time::SystemTime::now();
+        let hours = |h: u64| Some(now - Duration::from_secs(h * 3600));
+        let check = |path: &str, kind, last_used| {
+            let art = Artifact {
+                last_used,
+                ..art(Path::new(path), kind, false)
+            };
+            let page = artifact_page(vec![art], Some(Path::new("/home/saya")));
+            assert_eq!(page.items.len(), 1, "tetap didaftar");
+            page.items[0].checked
+        };
+        let pad = "/tmp/claude-1/s/12345678/scratchpad";
+        assert!(!check(pad, ArtifactKind::AgentScratch, hours(2)));
+        assert!(!check(pad, ArtifactKind::AgentScratch, None));
+        assert!(check(pad, ArtifactKind::AgentScratch, hours(25)));
+        let test = ArtifactKind::TempTest;
+        assert!(!check("/tmp/codex-notes", test, hours(100)));
+        assert!(check("/tmp/tmp.aB3dE6", test, hours(2)));
+    }
+
+    #[test]
+    fn copies_in_managed_folders_are_listed_but_not_preselected() {
+        let home = Path::new("/home/saya");
+        for path in [
+            "/home/saya/Library/Application Support/x/a.bin",
+            "/home/saya/.config/x/a.bin",
+            "/home/saya/dev/app/node_modules/x/a.bin",
+            "/home/saya/dev/app/.git/objects/a.bin",
+            "/Applications/X.app/Contents/a.bin",
+            "/home/saya/Pictures/Foto.photoslibrary/originals/a.jpg",
+        ] {
+            let dupe = DupeGroup {
+                size: 1,
+                hash: String::new(),
+                files: vec![
+                    "/home/saya/Documents/a.bin".into(),
+                    path.into(),
+                    "/home/saya/Downloads/a.bin".into(),
+                ],
+            };
+            let mut page = dupe_page(vec![dupe], Path::new("/"), Some(home));
+            let checked = |page: &Page| page.items.iter().map(|i| i.checked).collect::<Vec<_>>();
+            assert_eq!(checked(&page), [false, false, true], "{path}");
+            page.select(true, Some(home));
+            assert_eq!(checked(&page), [false, false, true], "{path}");
+        }
+        assert!(!in_managed_folder(
+            Path::new("/home/saya/Documents/.a.bin"),
+            Some(home)
+        ));
+    }
+
+    #[test]
+    fn big_file_changed_while_the_dialog_is_open_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("besar");
+        write(&path, "x").unwrap();
+        let chosen = Chosen {
+            path: path.clone(),
+            size: 1,
+            stamp: None,
+            group: 0,
+        };
+        let Step::Ask(ask) = prepare_files(vec![chosen], Vec::new()) else {
+            panic!("harus bertanya");
+        };
+        write(&path, "tulisan baru").unwrap();
+        // Permanen, supaya kegagalan tes tidak mengotori Trash user.
+        (ask.next)(true, &AtomicBool::new(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "tulisan baru");
+    }
+
+    #[test]
     fn changed_or_replaced_files_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let [same, changed, folder, growing] =
@@ -1352,11 +1485,11 @@ mod tests {
         let stamps = [&same, &changed].map(|p| (p.clone(), stamp(p).unwrap()));
         let guard = unchanged_guard(HashMap::from(stamps));
         write(&changed, "lebih panjang").unwrap();
-        // Tanpa catatan (mode File Besar), log yang terus tumbuh boleh dihapus.
+        // Tanpa catatan tidak bisa dipastikan sama, jadi ditolak.
         write(&growing, "lebih panjang").unwrap();
-        let rejected = guard(&[same, changed.clone(), folder.clone(), growing]);
+        let rejected = guard(&[same, changed.clone(), folder.clone(), growing.clone()]);
         let rejected: Vec<_> = rejected.into_iter().map(|(p, _)| p).collect();
-        assert_eq!(rejected, [changed, folder]);
+        assert_eq!(rejected, [changed, folder, growing]);
     }
 
     #[test]
@@ -1394,7 +1527,7 @@ mod tests {
             for filled in [false, true] {
                 if filled {
                     *tab.page(mode) = match mode {
-                        Mode::Dupes => dupe_page(page.dupes.clone(), Path::new("/")),
+                        Mode::Dupes => dupe_page(page.dupes.clone(), Path::new("/"), None),
                         Mode::Big | Mode::Old => Page {
                             items: vec![file.clone()],
                             ..Default::default()

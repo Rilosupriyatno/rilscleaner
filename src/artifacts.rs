@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::procs::{ProcInfo, names};
 use crate::remove::size_and_newest_change;
-use crate::safety::{is_protected_path, normalize, resolve};
+use crate::safety::{inside, is_protected_path, normalize, resolve};
 
 /// Sisa agent yang diubah kurang dari ini dianggap masih dipakai.
 const RECENT: Duration = Duration::from_secs(60 * 60);
@@ -231,6 +231,7 @@ pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
         .flatten()
         .map(normalize)
         .collect();
+    let workspaces = open_workspaces(procs, dirs::home_dir().as_deref());
     let tools: HashSet<String> = procs
         .iter()
         .flat_map(names)
@@ -252,6 +253,7 @@ pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
         art.in_use = projects.iter().flatten().any(|project| {
             let project = normalize(project);
             running.iter().any(|text| mentions(text, &project))
+                || workspaces.iter().any(|root| inside(&project, root))
         });
     }
 }
@@ -285,6 +287,7 @@ fn newest_files(dir: &Path, count: usize) -> Vec<PathBuf> {
     let mut files: Vec<(SystemTime, PathBuf)> = WalkDir::new(dir)
         .follow_links(false)
         .follow_root_links(false)
+        .same_file_system(true)
         .into_iter()
         .flatten()
         .filter(|entry| entry.file_type().is_file())
@@ -309,6 +312,87 @@ fn cache_tools(path: &Path) -> &'static [&'static str] {
     } else {
         &[]
     }
+}
+
+/// Folder kerja proses yang merupakan akar proyek: prosesnya bisa memakai
+/// artefak semua proyek di dalamnya. Home dan induknya tidak dihitung, karena
+/// terminal biasa terbuka di sana.
+fn open_workspaces(procs: &[ProcInfo], home: Option<&Path>) -> HashSet<String> {
+    const MARKERS: &[&str] = &[
+        ".git",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "Cargo.toml",
+        "pyproject.toml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "go.work",
+    ];
+    let homes: Vec<String> = home
+        .into_iter()
+        .flat_map(|home| [Some(home.to_path_buf()), resolve(home)])
+        .flatten()
+        .map(|home| normalize(&home))
+        .collect();
+    let dirs: HashSet<&Path> = procs.iter().filter_map(|p| p.cwd.as_deref()).collect();
+    dirs.into_iter()
+        .filter(|dir| dir.parent().is_some())
+        .filter(|dir| MARKERS.iter().any(|marker| dir.join(marker).exists()))
+        .map(normalize)
+        .filter(|dir| !homes.iter().any(|home| home == dir || inside(home, dir)))
+        .collect()
+}
+
+/// Sisa agent yang cukup meyakinkan untuk dipilih otomatis; sisanya tetap
+/// didaftar. Jenis artefak lain selalu `true`.
+pub fn is_clearly_abandoned(art: &Artifact, now: SystemTime) -> bool {
+    const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+    let idle = || {
+        art.last_used
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| age > IDLE)
+    };
+    match art.kind {
+        ArtifactKind::AgentScratch => idle(),
+        ArtifactKind::TempTest => {
+            let name = art.path.file_name().unwrap_or_default().to_string_lossy();
+            let loose = LOOSE_PREFIXES.iter().find_map(|p| name.strip_prefix(p));
+            // `codex-*` juga dipakai sesi agent, yang bisa hidup tapi diam.
+            loose.is_none_or(is_generated_suffix) && (!name.starts_with("codex-") || idle())
+        }
+        _ => true,
+    }
+}
+
+/// Awalan yang juga wajar dipakai user, mis. `codex-notes`.
+const LOOSE_PREFIXES: &[&str] = &["jest_", "cargo-test", "codex-"];
+
+/// Akhiran acak dari alat: UUID, hash, waktu epoch, atau acakan `mkdtemp`.
+/// Kata, kata bernomor, dan tanggal ditolak karena bisa ditulis user.
+fn is_generated_suffix(suffix: &str) -> bool {
+    let suffix = suffix.trim_start_matches(['-', '_', '.']);
+    let has = |test: fn(&u8) -> bool| suffix.as_bytes().iter().any(test);
+    let all = |test: fn(&u8) -> bool| suffix.as_bytes().iter().all(test);
+    let groups: Vec<usize> = suffix.split('-').map(str::len).collect();
+    if groups == [8, 4, 4, 4, 12] {
+        return all(|b| b.is_ascii_hexdigit() || *b == b'-');
+    }
+    if !all(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    if is_number(suffix) {
+        return matches!(suffix.len(), 10 | 13 | 16 | 19);
+    }
+    // Pada kata bernomor, angkanya hanya di akhir.
+    let digit_inside = suffix
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_digit() && pair[1].is_ascii_alphabetic());
+    let hash = suffix.len() >= 8 && all(u8::is_ascii_hexdigit);
+    let random = suffix.len() >= 6 && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
+    digit_inside && (hash || random)
 }
 
 /// `text` memuat `path` secara utuh: `/a/app` tidak cocok dengan `/a/app-2`.
@@ -443,9 +527,7 @@ fn is_temp_test_name(name: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     } else {
-        ["pytest-of-", "jest_", "cargo-test", "codex-"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        name.starts_with("pytest-of-") || LOOSE_PREFIXES.iter().any(|p| name.starts_with(p))
     }
 }
 
@@ -743,6 +825,86 @@ mod tests {
                 assert_eq!(art.in_use, art.project == tmp.path().join("a"));
             }
         }
+    }
+
+    #[test]
+    fn process_at_the_workspace_root_uses_nested_projects() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mono");
+        touch(root.join("pnpm-workspace.yaml"));
+        touch(root.join("packages/web/package.json"));
+        mkdir(root.join("packages/web/node_modules"));
+        touch(tmp.path().join("lain/package.json"));
+        mkdir(tmp.path().join("lain/node_modules"));
+        let at = |cwd: &Path| {
+            let proc = ProcInfo {
+                name: "node".into(),
+                cwd: Some(cwd.to_path_buf()),
+                ..Default::default()
+            };
+            let mut found = scan(tmp.path());
+            assert_eq!(found.len(), 2);
+            mark_in_use(&mut found, &[proc]);
+            found.retain(|art| art.in_use);
+            found.into_iter().map(|a| a.path).collect::<Vec<_>>()
+        };
+        assert_eq!(at(&root), [root.join("packages/web/node_modules")]);
+        // Bukan akar proyek.
+        assert!(at(&root.join("packages")).is_empty());
+        assert!(at(tmp.path()).is_empty());
+
+        let shell = ProcInfo {
+            cwd: Some(root.clone()),
+            ..Default::default()
+        };
+        let shell = std::slice::from_ref(&shell);
+        assert_eq!(open_workspaces(shell, None).len(), 1);
+        assert!(open_workspaces(shell, Some(&root)).is_empty());
+        assert!(open_workspaces(shell, Some(&root.join("packages"))).is_empty());
+    }
+
+    #[test]
+    fn loose_names_need_a_generated_suffix() {
+        let now = SystemTime::now();
+        let certain = |name: &str, idle: Duration| {
+            let art = Artifact {
+                path: Path::new("/tmp").join(name),
+                kind: ArtifactKind::TempTest,
+                project: PathBuf::new(),
+                size: 0,
+                last_used: Some(now - idle),
+                in_use: false,
+            };
+            is_clearly_abandoned(&art, now)
+        };
+        for name in [
+            "codex-aB3dE6",
+            "codex-0b9f1c2e-1a2b-4c3d-8e9f-001122334455",
+            "jest_1a2b3c4d",
+            "cargo-testxY7zQ1",
+            "cargo-test-1735480000000",
+            "pytest-of-rilo",
+            ".tmpAbc123",
+        ] {
+            assert!(certain(name, 25 * HOUR), "{name}");
+        }
+        for name in [
+            "codex-notes",
+            "codex-notes2",
+            "codex-Project2",
+            "codex-2024-12-01",
+            "codex-20241201",
+            "codex-",
+            "jest_rs",
+            "jest_config",
+            "cargo-tests",
+            "cargo-test-saya",
+        ] {
+            assert!(!certain(name, 1000 * HOUR), "{name}");
+        }
+        // Sesi codex bisa hidup tapi diam; sisa test tidak.
+        assert!(!certain("codex-aB3dE6", 23 * HOUR));
+        assert!(certain("jest_1a2b3c4d", 2 * HOUR));
     }
 
     #[test]

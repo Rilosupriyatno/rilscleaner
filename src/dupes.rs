@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::time::SystemTime;
 
 use crate::files::walk_files;
-use crate::safety::{follows_final_link, normalize, resolve};
+use crate::safety::{follows_final_link, in_trash, normalize, resolve};
 
 /// Bagian awal file yang dibandingkan lebih dulu, sekaligus besar sekali baca.
 const PREFIX_BYTES: usize = 64 * 1024;
@@ -304,10 +304,13 @@ pub fn unsafe_deletions(
         if chosen.is_empty() {
             continue;
         }
-        let kept_is_intact = kept.iter().any(|file| still_matches(file, group));
+        // Salinan di Trash bisa hilang kapan saja, jadi tidak dihitung.
+        let kept_is_intact = kept
+            .iter()
+            .any(|file| !in_trash(file) && still_matches(file, group));
         for path in chosen {
             let reason = if !kept_is_intact {
-                "salinan yang disimpan sudah hilang atau berubah"
+                "salinan yang disimpan sudah hilang, berubah, atau ada di Trash"
             } else if !still_matches(path, group) {
                 "isinya berubah sejak dipindai"
             } else {
@@ -632,6 +635,28 @@ mod tests {
         let (_dir, groups) = scanned_copies();
         let selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
         assert_eq!(unsafe_deletions(&groups, &selected), []);
+    }
+
+    #[test]
+    fn a_copy_in_the_trash_is_never_the_one_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let trashed = home.path().join(".Trash/a.bin");
+        let real = home.path().join("Documents/a.bin");
+        // Yang di Trash lebih lama, jadi dulu dianggap yang asli.
+        write(&trashed, b"isi", 1);
+        write(&real, b"isi", 9);
+        assert_eq!(find(home.path(), 1), []);
+        assert_eq!(find(&home.path().join(".Trash"), 1), []);
+
+        let mut group = group(&[]);
+        group.size = 3;
+        group.hash = blake3::hash(b"isi").to_hex().to_string();
+        group.files = vec![trashed.clone(), real.clone()];
+        let groups = [group];
+        let rejected = unsafe_deletions(&groups, &[real.clone()].into());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, real);
+        assert_eq!(unsafe_deletions(&groups, &[trashed].into()), []);
     }
 
     #[test]

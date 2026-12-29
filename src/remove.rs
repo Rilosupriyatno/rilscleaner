@@ -30,13 +30,24 @@ pub struct RemoveReport {
 
 /// Hapus setiap path; yang dilindungi ditolak dan sisanya tetap diproses.
 pub fn remove_paths(paths: &[PathBuf], mode: RemoveMode) -> RemoveReport {
-    remove_with(paths, |p| match mode {
-        RemoveMode::Trash => trash::delete(p).map_err(|e| trash_reason(&e)),
-        RemoveMode::Permanent => remove_permanently(p).map_err(|e| io_reason(&e)),
-    })
+    match mode {
+        RemoveMode::Trash => remove_with(
+            paths,
+            |_| None,
+            |p| trash::delete(p).map_err(|e| trash_reason(&e)),
+        ),
+        RemoveMode::Permanent => remove_with(paths, mount_reason, |p| {
+            remove_permanently(p).map_err(|e| io_reason(&e))
+        }),
+    }
 }
 
-fn remove_with(paths: &[PathBuf], remove: impl Fn(&Path) -> Result<(), String>) -> RemoveReport {
+/// `refuse` memberi alasan penolakan tambahan untuk path yang sudah lolos `safety`.
+fn remove_with(
+    paths: &[PathBuf],
+    refuse: impl Fn(&Path) -> Option<&'static str>,
+    remove: impl Fn(&Path) -> Result<(), String>,
+) -> RemoveReport {
     let mut report = RemoveReport::default();
     for path in paths {
         let target = match checked_target(path) {
@@ -48,6 +59,10 @@ fn remove_with(paths: &[PathBuf], remove: impl Fn(&Path) -> Result<(), String>) 
         };
         if let Err(e) = target.symlink_metadata() {
             report.failed.push((path.clone(), io_reason(&e)));
+            continue;
+        }
+        if let Some(reason) = refuse(&target) {
+            report.refused.push((path.clone(), reason.to_string()));
             continue;
         }
         let before = path_size(&target);
@@ -77,6 +92,98 @@ fn checked_target(p: &Path) -> Result<PathBuf, &'static str> {
         Some(reason) => Err(reason),
         None => Ok(target),
     }
+}
+
+const MOUNT_POINT: &str = "titik kait disk lain";
+const HOLDS_MOUNT: &str = "berisi disk lain yang terpasang";
+
+/// Alasan `p` tidak boleh dihapus permanen: penghapusan akan masuk ke disk lain.
+#[cfg(unix)]
+fn mount_reason(p: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    if let Some(real) = crate::safety::resolve(p)
+        && let Ok(table) = fs::read_to_string("/proc/self/mountinfo")
+        && let Some(reason) = mounted_at_or_inside(&real, &table)
+    {
+        return Some(reason);
+    }
+    device_reason(p, |path| Some(path.symlink_metadata().ok()?.dev()))
+}
+
+/// `device` memberi nomor perangkat sebuah path tanpa mengikuti symlink.
+#[cfg(unix)]
+fn device_reason(p: &Path, device: impl Fn(&Path) -> Option<u64>) -> Option<&'static str> {
+    let own = device(p)?;
+    // Induknya boleh symlink, seperti `/tmp` di macOS.
+    let parent = p.parent().and_then(|dir| dir.canonicalize().ok());
+    if parent.and_then(|dir| device(&dir)) != Some(own) {
+        return Some(MOUNT_POINT);
+    }
+    walkdir::WalkDir::new(p)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .flatten()
+        .any(|entry| device(entry.path()).is_some_and(|other| other != own))
+        .then_some(HOLDS_MOUNT)
+}
+
+/// Mencocokkan `p` dengan isi `/proc/self/mountinfo`. Bind mount dari disk yang
+/// sama dan titik kait di folder yang tidak terbaca hanya terlihat di sana.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn mounted_at_or_inside(p: &Path, mountinfo: &str) -> Option<&'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    let mounts = mountinfo.lines().filter_map(|line| {
+        let raw = line.split(' ').nth(4)?.as_bytes();
+        // Spasi dan sejenisnya ditulis oktal, mis. `\040`.
+        let (mut path, mut at) = (Vec::new(), 0);
+        while at < raw.len() {
+            let octal = (raw[at] == b'\\')
+                .then(|| std::str::from_utf8(raw.get(at + 1..at + 4)?).ok())
+                .flatten()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+            path.push(octal.unwrap_or(raw[at]));
+            at += if octal.is_some() { 4 } else { 1 };
+        }
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&path)))
+    });
+    let inside: Vec<PathBuf> = mounts.filter(|mount| mount.starts_with(p)).collect();
+    if inside.iter().any(|mount| mount == p) {
+        Some(MOUNT_POINT)
+    } else {
+        (!inside.is_empty()).then_some(HOLDS_MOUNT)
+    }
+}
+
+/// Alasan `p` tidak boleh dihapus permanen. Di Windows disk lain hanya bisa
+/// muncul di dalam folder sebagai titik kait volume, sejenis junction.
+#[cfg(windows)]
+fn mount_reason(p: &Path) -> Option<&'static str> {
+    walkdir::WalkDir::new(p)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .flatten()
+        .find(|entry| fs::read_link(entry.path()).is_ok_and(|to| is_volume(&to)))
+        .map(|entry| {
+            if entry.depth() == 0 {
+                MOUNT_POINT
+            } else {
+                HOLDS_MOUNT
+            }
+        })
+}
+
+/// Tujuan titik kait volume, mis. `\\?\Volume{guid}\`; junction biasa menunjuk
+/// ke sebuah folder.
+#[cfg(any(windows, test))]
+fn is_volume(link_target: &Path) -> bool {
+    let text = link_target.to_string_lossy().to_lowercase();
+    let text = text.trim_start_matches(['\\', '?', '.']);
+    text.strip_prefix("volume{")
+        .and_then(|rest| rest.split_once('}'))
+        .is_some_and(|(_, rest)| rest.trim_matches('\\').is_empty())
 }
 
 /// [`PERMISSION_DENIED`] hanya bila OS memang menolak karena hak akses file.
@@ -145,7 +252,8 @@ fn remove_permanently(p: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Total ukuran file di `p`. Symlink tidak diikuti dan dihitung nol.
+/// Total ukuran file di `p`. Symlink tidak diikuti dan dihitung nol; isi disk
+/// lain yang terpasang di dalamnya tidak dihitung.
 pub fn path_size(p: &Path) -> u64 {
     size_and_newest_change(p).0
 }
@@ -156,7 +264,9 @@ pub(crate) fn size_and_newest_change(p: &Path) -> (u64, Option<SystemTime>) {
     let mut newest = None;
     let entries = walkdir::WalkDir::new(p)
         .follow_links(false)
-        .follow_root_links(false);
+        .follow_root_links(false)
+        // Untuk symlink, walkdir akan memeriksa tujuannya, yang bisa tidak ada.
+        .same_file_system(p.symlink_metadata().is_ok_and(|meta| meta.is_dir()));
     for entry in entries.into_iter().flatten() {
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -208,7 +318,10 @@ fn split_protected(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let mut refused = Vec::new();
     for path in paths {
         match checked_target(path) {
-            Ok(target) => allowed.push(target),
+            Ok(target) => match mount_reason(&target) {
+                Some(reason) => refused.push(format!("{} ({reason})", path.display())),
+                None => allowed.push(target),
+            },
             Err(reason) => refused.push(format!("{} ({reason})", path.display())),
         }
     }
@@ -234,7 +347,8 @@ fn run_elevated(paths: &[PathBuf]) -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn shell_command(paths: &[PathBuf]) -> anyhow::Result<String> {
-    let mut command = String::from("/bin/rm -rf --");
+    // `-x`: titik kait di folder yang hanya terbaca root tetap tidak dimasuki.
+    let mut command = String::from("/bin/rm -rfx --");
     for path in paths {
         let text = utf8(path)?;
         command.push_str(&format!(" '{}'", text.replace('\'', r"'\''")));
@@ -245,7 +359,10 @@ fn shell_command(paths: &[PathBuf]) -> anyhow::Result<String> {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn run_elevated(paths: &[PathBuf]) -> anyhow::Result<()> {
     let mut command = Command::new("/usr/bin/pkexec");
-    command.args(["/bin/rm", "-rf", "--"]).args(paths);
+    // Titik kait di folder yang hanya terbaca root tetap tidak dimasuki.
+    command
+        .args(["/bin/rm", "-rf", "--one-file-system", "--"])
+        .args(paths);
     run(command)
 }
 
@@ -423,6 +540,98 @@ mod tests {
         assert!(!file.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn detects_mount_points_and_their_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("dir");
+        let disk = dir.join("sub/disk");
+        fs::create_dir_all(&disk).unwrap();
+        fs::write(disk.join("isi"), "x").unwrap();
+        let device = |p: &Path| Some(if p.starts_with(&disk) { 2 } else { 1 });
+        assert_eq!(device_reason(&disk, device), Some(MOUNT_POINT));
+        assert_eq!(device_reason(&dir, device), Some(HOLDS_MOUNT));
+        assert_eq!(device_reason(&disk.join("isi"), device), None);
+        assert_eq!(device_reason(&dir, |_| Some(1)), None);
+        // Perangkat sungguhan: `/dev` selalu berupa mount sendiri.
+        assert_eq!(mount_reason(Path::new("/dev")), Some(MOUNT_POINT));
+        assert_eq!(mount_reason(&dir), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_bind_mounts_from_mountinfo() {
+        let table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            40 22 8:1 /data /home/a/my\\040app/data rw - ext4 /dev/sda1 rw\n";
+        let check = |p: &str| mounted_at_or_inside(Path::new(p), table);
+        assert_eq!(check("/home/a/my app/data"), Some(MOUNT_POINT));
+        assert_eq!(check("/home/a/my app"), Some(HOLDS_MOUNT));
+        assert_eq!(check("/home/a/my app/data/x"), None);
+        assert_eq!(check("/home/a/my"), None);
+    }
+
+    #[test]
+    fn tells_volume_mounts_from_junctions() {
+        let guid = "Volume{26a21bda-a627-11d7-9931-806e6f6e6963}";
+        assert!(is_volume(Path::new(&format!(r"\\?\{guid}\"))));
+        assert!(is_volume(Path::new(&format!(r"\??\{guid}\"))));
+        assert!(!is_volume(Path::new(r"C:\Users\a\proyek")));
+        assert!(!is_volume(Path::new(&format!(r"\\?\{guid}\folder"))));
+    }
+
+    /// Disk kecil sungguhan yang dilepas lagi saat tes selesai atau gagal.
+    #[cfg(target_os = "macos")]
+    struct Disk(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl Disk {
+        fn attach(image: &Path, at: &Path) -> Disk {
+            let hdiutil = |args: &[&str], path: &Path| {
+                let mut command = Command::new("/usr/bin/hdiutil");
+                let done = command.args(args).arg(path).output().unwrap();
+                assert!(done.status.success(), "{done:?}");
+            };
+            let create = ["create", "-size", "4m", "-fs", "HFS+", "-volname", "uji"];
+            hdiutil(&create, image);
+            let at_text = at.to_str().unwrap();
+            hdiutil(&["attach", "-nobrowse", "-mountpoint", at_text], image);
+            Disk(at.to_path_buf())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let mut command = Command::new("/usr/bin/hdiutil");
+            let _ = command.args(["detach", "-force"]).arg(&self.0).output();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "memasang disk image; jalankan dengan --ignored"]
+    fn permanent_delete_never_enters_a_mounted_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        let at = dir.join("disk");
+        fs::create_dir_all(&at).unwrap();
+        fs::write(dir.join("lokal"), [0; 10]).unwrap();
+        let _disk = Disk::attach(&tmp.path().join("uji.dmg"), &at);
+        let precious = at.join("penting");
+        fs::write(&precious, [0; 5000]).unwrap();
+
+        let targets = [dir.clone(), at.clone()];
+        let report = remove_paths(&targets, RemoveMode::Permanent);
+        assert_eq!(report.refused.len(), 2, "{report:?}");
+        assert!(elevate_with(&targets, |_| panic!("elevasi diminta")).is_err());
+        assert_eq!(path_size(&dir), 10);
+        // Seandainya pemeriksaan luput, `rm` sendiri tidak masuk ke disk itu.
+        let command = shell_command(std::slice::from_ref(&dir)).unwrap();
+        let _ = Command::new("/bin/sh").args(["-c", &command]).output();
+        assert!(precious.exists());
+        assert!(!dir.join("lokal").exists());
+    }
+
     #[test]
     fn protected_paths_never_reach_the_remover() {
         let tmp = tempfile::tempdir().unwrap();
@@ -433,6 +642,7 @@ mod tests {
 
         let report = remove_with(
             &[home.clone(), protected(), "relatif".into(), file.clone()],
+            |_| None,
             |p| {
                 calls.borrow_mut().push(p.to_path_buf());
                 Ok(())
@@ -451,7 +661,11 @@ mod tests {
         let file = tmp.path().join("a");
         fs::write(&file, "xyz").unwrap();
 
-        let report = remove_with(std::slice::from_ref(&file), |_| Err("gagal".into()));
+        let report = remove_with(
+            std::slice::from_ref(&file),
+            |_| None,
+            |_| Err("gagal".into()),
+        );
 
         assert_eq!(report.failed, [(file, "gagal".to_string())]);
         assert!(report.removed.is_empty());

@@ -219,10 +219,7 @@ fn ask_remaining(
         permanent: false,
         guard: Arc::new(move |paths| {
             // Aplikasi lain bisa saja dipasang selagi dialog terbuka.
-            let apps = list_apps();
-            let claimed = |path: &&PathBuf| is_claimed_by_other(&own, &apps, path);
-            let reject = |path: &PathBuf| (path.clone(), "dipakai aplikasi lain".to_string());
-            paths.iter().filter(claimed).map(reject).collect()
+            claimed_paths(&own, &list_apps(), paths)
         }),
     }))
 }
@@ -259,6 +256,25 @@ fn stop_targets(
         }
     }
     (kills, untouched)
+}
+
+/// Yang dipakai aplikasi selain `own`. Daftar aplikasi yang kosong berarti gagal
+/// dibaca, jadi semuanya ditolak.
+fn claimed_paths(
+    own: &InstalledApp,
+    apps: &[InstalledApp],
+    paths: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let reason = if apps.is_empty() {
+        "daftar aplikasi tidak terbaca"
+    } else {
+        "dipakai aplikasi lain"
+    };
+    paths
+        .iter()
+        .filter(|path| apps.is_empty() || is_claimed_by_other(own, apps, path))
+        .map(|path| (path.clone(), reason.to_string()))
+        .collect()
 }
 
 fn with_sizes(paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
@@ -971,6 +987,17 @@ mod tests {
         assert!(!is_recent(Some(now - 31 * day), now));
         assert_eq!(orphan_tags(None, now)[0].0, RECENT_BADGE);
         assert_eq!(orphan_tags(Some(now - 31 * day), now)[0].0, "mungkin");
+    }
+
+    #[test]
+    fn unreadable_app_list_refuses_every_removal() {
+        let own = app("Foozle", "com.contoh.foozle", Path::new("/x/Foozle.app"));
+        let paths = [
+            PathBuf::from("/x/Foozle.app"),
+            "/x/com.contoh.foozle".into(),
+        ];
+        assert_eq!(claimed_paths(&own, &[], &paths).len(), 2);
+        assert_eq!(claimed_paths(&own, std::slice::from_ref(&own), &paths), []);
     }
 
     #[test]

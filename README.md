@@ -68,9 +68,9 @@ dimuat saat aplikasi berjalan, jadi pemasangan tetap berhasil di komputer tanpa 
 
 ## Pengaman
 
-- Penghapusan masuk **Trash / Recycle Bin**. Pengecualian: **Artefak Build** dan **Sisa Agent**
-  bawaannya hapus permanen (memindahkan ke Trash tidak membebaskan ruang). Pilihannya terlihat
-  di dialog konfirmasi dan bisa dimatikan.
+- Penghapusan masuk **Trash / Recycle Bin**, kecuali Anda mencentang **Hapus permanen** di dialog
+  konfirmasi. Ruang baru kembali setelah Trash dikosongkan atau bila dihapus permanen.
+- Hapus permanen dan hapus sebagai admin menolak folder yang berisi disk lain yang terpasang.
 - Folder sistem, folder home, dan proses inti sistem tidak bisa dihapus atau dihentikan.
   RilsCleaner juga tidak bisa mematikan dirinya sendiri.
 - Setiap penghapusan dan penghentian minta konfirmasi dengan ringkasan isinya.

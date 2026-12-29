@@ -74,6 +74,14 @@ const PROTECTED_PROCESSES: &[&str] = &[
     "gnome-shell",
     "kwin_x11",
     "kwin_wayland",
+    "svchost.exe",
+    "plasmashell",
+    "sway",
+    "Xwayland",
+    "gdm",
+    "sddm",
+    "dbus-daemon",
+    "systemd-logind",
 ];
 
 /// `Some(alasan)` bila `p` tidak boleh dihapus.
@@ -161,8 +169,37 @@ fn fold(s: &str) -> String {
     }
 }
 
+/// `dir` sendiri adalah folder Trash, di home atau di disk mana pun.
+pub(crate) fn is_trash_dir(dir: &Path) -> bool {
+    let named = |path: Option<&Path>, name: &str| {
+        path.and_then(Path::file_name)
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+    };
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix(".trash-") {
+        // `.Trash-<uid>` di disk lain (Linux).
+        Some(uid) => !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()),
+        None if name == "trash" => {
+            let share = dir.parent();
+            named(share, "share") && named(share.and_then(Path::parent), ".local")
+                || cfg!(target_os = "linux")
+                    && dirs::data_dir().is_some_and(|data| data.join("Trash") == dir)
+        }
+        None => matches!(&*name, ".trash" | ".trashes" | "$recycle.bin"),
+    }
+}
+
+/// `path` adalah folder Trash atau berada di dalamnya, juga lewat symlink.
+pub(crate) fn in_trash(path: &Path) -> bool {
+    let real = path.canonicalize().ok();
+    path.ancestors()
+        .chain(real.iter().flat_map(|real| real.ancestors()))
+        .any(is_trash_dir)
+}
+
 /// `path` berada di dalam `dir` (tidak termasuk `dir` itu sendiri).
-fn inside(path: &str, dir: &str) -> bool {
+pub(crate) fn inside(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir.trim_end_matches('/'))
         .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
 }
@@ -230,6 +267,28 @@ pub fn is_protected_process(pid: u32, name: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn recognizes_trash_folders_on_any_volume() {
+        for path in [
+            "/Users/a/.Trash/x/a.bin",
+            "/home/a/.local/share/Trash/files/a.bin",
+            "/Volumes/Data/.Trashes/501/a.bin",
+            "/media/usb/.Trash-1000/files/a.bin",
+            "D:/$Recycle.Bin/S-1-5/a.bin",
+            "D:/$RECYCLE.BIN/a.bin",
+        ] {
+            assert!(in_trash(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Users/a/Documents/a.bin",
+            "/Users/a/Trash/a.bin",
+            "/Users/a/.Trash-lama/a.bin",
+            "/Users/a/.trashed/a.bin",
+        ] {
+            assert!(!in_trash(Path::new(path)), "{path}");
+        }
+    }
 
     fn home() -> std::path::PathBuf {
         dirs::home_dir().unwrap()
@@ -369,6 +428,18 @@ mod tests {
         assert!(is_protected_process(std::process::id(), "rilscleaner").is_some());
         assert!(is_protected_process(4242, "WindowServer").is_some());
         assert!(is_protected_process(4242, "Explorer.EXE").is_some());
+        for name in [
+            "svchost.exe",
+            "plasmashell",
+            "sway",
+            "Xwayland",
+            "gdm",
+            "sddm",
+            "dbus-daemon",
+            "systemd-logind",
+        ] {
+            assert!(is_protected_process(4242, name).is_some(), "{name}");
+        }
         assert!(is_protected_process(4242, "node").is_none());
     }
 }
