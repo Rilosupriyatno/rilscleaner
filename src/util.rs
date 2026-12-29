@@ -25,6 +25,17 @@ pub fn human_size(bytes: u64) -> String {
 /// Keluaran perintah tanpa shell, atau `None` bila tidak ada, gagal, atau
 /// melewati `timeout` (perintahnya lalu dimatikan).
 pub(crate) fn output_of(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let (success, output) = output_with_status(program, args, timeout)?;
+    success.then_some(output)
+}
+
+/// Seperti `output_of`, tetapi keluaran perintah yang gagal ikut dikembalikan
+/// bersama tanda berhasil atau tidaknya.
+pub(crate) fn output_with_status(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, String)> {
     let deadline = Instant::now() + timeout;
     let mut command = Command::new(program);
     command
@@ -62,8 +73,8 @@ pub(crate) fn output_of(program: &str, args: &[&str], timeout: Duration) -> Opti
             }
         }
     };
-    let output = output.filter(|_| status.success())?;
-    Some(String::from_utf8_lossy(&output).into_owned())
+    let output = String::from_utf8_lossy(&output?).into_owned();
+    Some((status.success(), output))
 }
 
 #[cfg(test)]
