@@ -645,10 +645,15 @@ fn unchanged_guard(stamps: HashMap<PathBuf, Stamp>) -> Guard {
     })
 }
 
-fn dupe_guard(groups: Vec<DupeGroup>) -> Guard {
+/// `kept` dari [`kept_copies`] saat dialog disiapkan: kelompok yang waktu itu
+/// menyisakan salinan layak harus tetap menyisakannya, bukan hanya salinan di
+/// cache.
+fn dupe_guard(groups: Vec<DupeGroup>, kept: Vec<bool>, home: Option<PathBuf>) -> Guard {
     Arc::new(move |paths| {
         let batch: HashSet<PathBuf> = paths.iter().cloned().collect();
-        unsafe_deletions(&groups, &batch)
+        unsafe_deletions(&groups, &batch, |group, path| {
+            !kept[group] || verdict::is_lasting_copy(path, home.as_deref())
+        })
     })
 }
 
@@ -687,7 +692,7 @@ fn prepare_files(chosen: Vec<Chosen>, dupes: Vec<DupeGroup>) -> Step {
             batches[c.group].push(judge(c));
         }
         batches.retain(|batch| !batch.is_empty());
-        dupe_guard(dupes)
+        dupe_guard(dupes, kept, home)
     };
     Step::Ask(ask_delete(Deletion {
         title: format!("Hapus {} file?", paths.len()),
@@ -1338,9 +1343,11 @@ mod tests {
 
     #[test]
     fn duplicates_are_deleted_only_while_a_kept_copy_is_intact() {
-        let (_dir, page) = dupes();
+        let (dir, page) = dupes();
         let paths: Vec<PathBuf> = page.chosen().map(|i| i.path.clone()).collect();
-        let guard = dupe_guard(page.dupes.clone());
+        let kept = kept_copies(&page.dupes, &paths, Some(dir.path()));
+        assert_eq!(kept, [true, true]);
+        let guard = dupe_guard(page.dupes.clone(), kept, Some(dir.path().into()));
         assert_eq!(guard(&paths), []);
         std::fs::remove_file(&page.dupes[0].files[0]).unwrap();
         let rejected: Vec<PathBuf> = guard(&paths).into_iter().map(|(p, _)| p).collect();
@@ -1590,6 +1597,38 @@ mod tests {
         assert!(page.items[0].original);
         page.select_safe();
         assert_eq!(checked(&page), [false, false]);
+    }
+
+    /// Salinan di Documents hilang atau berubah selagi dialog terbuka: salinan di
+    /// cache tidak cukup untuk meneruskan penghapusan.
+    #[test]
+    fn deletion_is_refused_when_only_a_cache_copy_would_remain() {
+        let dir = tempfile::Builder::new().prefix("uji").tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let names = ["Library/Caches/a", "Documents/b", "Downloads/c"];
+        let [cache, document, download] = names.map(|name| home.join(name));
+        for path in [&cache, &document, &download] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(path, "sama").unwrap();
+        }
+        let groups = find_duplicates(&home, 1, &AtomicBool::new(false), &|_| {});
+        let guard_for = |chosen: &[PathBuf]| {
+            let kept = kept_copies(&groups, chosen, Some(&home));
+            dupe_guard(groups.clone(), kept, Some(home.clone()))
+        };
+        let chosen = std::slice::from_ref(&download);
+        let guard = guard_for(chosen);
+        assert_eq!(guard(chosen), []);
+        write(&document, "beda").unwrap();
+        assert_eq!(guard(chosen).len(), 1, "berubah");
+        std::fs::remove_file(&document).unwrap();
+        assert_eq!(guard(chosen).len(), 1, "hilang");
+        write(&document, "sama").unwrap();
+        assert_eq!(guard(chosen), []);
+
+        // User sendiri memilih semua salinan layak, setelah diperingatkan.
+        let both = [document, download];
+        assert_eq!(guard_for(&both)(&both), []);
     }
 
     #[test]

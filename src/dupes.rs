@@ -279,9 +279,13 @@ pub fn validate_selection(groups: &[DupeGroup], selected: &HashSet<PathBuf>) -> 
 /// Pemeriksaan terakhir tepat sebelum menghapus: salinan di `selected` yang
 /// tidak boleh dihapus, beserta alasannya. Isi salinan yang dihapus dan yang
 /// disimpan dibaca ulang, jadi panggil dari thread latar.
+///
+/// `may_keep` menerima nomor kelompok dan salinan yang disimpan; hanya yang
+/// disetujuinya yang dihitung sebagai salinan yang tersisa.
 pub fn unsafe_deletions(
     groups: &[DupeGroup],
     selected: &HashSet<PathBuf>,
+    may_keep: impl Fn(usize, &Path) -> bool,
 ) -> Vec<(PathBuf, String)> {
     let all = |reason: &str| {
         let reject = |path: &PathBuf| (path.clone(), reason.to_string());
@@ -296,7 +300,7 @@ pub fn unsafe_deletions(
         .filter(|path| !known.contains(path))
         .map(|path| (path.clone(), "bukan bagian dari duplikat".to_string()))
         .collect();
-    for group in groups {
+    for (number, group) in groups.iter().enumerate() {
         let (chosen, kept): (Vec<&PathBuf>, Vec<&PathBuf>) = group
             .files
             .iter()
@@ -307,10 +311,10 @@ pub fn unsafe_deletions(
         // Salinan di Trash bisa hilang kapan saja, jadi tidak dihitung.
         let kept_is_intact = kept
             .iter()
-            .any(|file| !in_trash(file) && still_matches(file, group));
+            .any(|file| may_keep(number, file) && !in_trash(file) && still_matches(file, group));
         for path in chosen {
             let reason = if !kept_is_intact {
-                "salinan yang disimpan sudah hilang, berubah, atau ada di Trash"
+                "salinan yang layak disimpan sudah hilang, berubah, atau ada di Trash"
             } else if !still_matches(path, group) {
                 "isinya berubah sejak dipindai"
             } else {
@@ -634,7 +638,7 @@ mod tests {
     fn last_check_accepts_intact_copies() {
         let (_dir, groups) = scanned_copies();
         let selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
-        assert_eq!(unsafe_deletions(&groups, &selected), []);
+        assert_eq!(unsafe_deletions(&groups, &selected, |_, _| true), []);
     }
 
     #[test]
@@ -653,10 +657,13 @@ mod tests {
         group.hash = blake3::hash(b"isi").to_hex().to_string();
         group.files = vec![trashed.clone(), real.clone()];
         let groups = [group];
-        let rejected = unsafe_deletions(&groups, &[real.clone()].into());
+        let rejected = unsafe_deletions(&groups, &[real.clone()].into(), |_, _| true);
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].0, real);
-        assert_eq!(unsafe_deletions(&groups, &[trashed].into()), []);
+        assert_eq!(
+            unsafe_deletions(&groups, &[trashed].into(), |_, _| true),
+            []
+        );
     }
 
     #[test]
@@ -669,7 +676,7 @@ mod tests {
             let (_dir, groups) = scanned_copies();
             change(&groups[0].files[0]);
             let selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
-            assert_eq!(unsafe_deletions(&groups, &selected).len(), 2);
+            assert_eq!(unsafe_deletions(&groups, &selected, |_, _| true).len(), 2);
         }
     }
 
@@ -679,13 +686,13 @@ mod tests {
         let edited = groups[0].files[2].clone();
         std::fs::write(&edited, "tulisan baru").unwrap();
         let mut selected: HashSet<_> = groups[0].files[1..].iter().cloned().collect();
-        let rejected = unsafe_deletions(&groups, &selected);
+        let rejected = unsafe_deletions(&groups, &selected, |_, _| true);
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].0, edited);
         // Semua terpilih, atau file yang tidak pernah dipindai.
         selected.insert(groups[0].files[0].clone());
-        assert_eq!(unsafe_deletions(&groups, &selected).len(), 3);
+        assert_eq!(unsafe_deletions(&groups, &selected, |_, _| true).len(), 3);
         let stranger = HashSet::from([dir.path().join("lain")]);
-        assert_eq!(unsafe_deletions(&groups, &stranger).len(), 1);
+        assert_eq!(unsafe_deletions(&groups, &stranger, |_, _| true).len(), 1);
     }
 }
