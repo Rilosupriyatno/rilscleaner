@@ -41,6 +41,8 @@ pub struct ProcFlags {
     pub autostart: bool,
     pub unknown: bool,
     pub orphan: bool,
+    /// Yatim yang tidak wajar: bukan layanan sistem, aplikasi, atau auto-start.
+    pub stray: bool,
     pub agent_leftover: bool,
     pub protected: bool,
 }
@@ -131,8 +133,6 @@ const SYSTEM_APP_DIRS: &[&str] = &[
     "/System",
     "/Applications",
     "/Library",
-    "/bin",
-    "/usr/bin",
     "/usr/libexec",
     "/usr/lib",
     "/usr/sbin",
@@ -142,6 +142,10 @@ const SYSTEM_APP_DIRS: &[&str] = &[
     "C:/Program Files",
     "C:/Program Files (x86)",
 ];
+
+/// Program bawaan yang biasa menjalankan skrip orang lain (`/bin/bash x.sh`):
+/// yatim dari sini tetap mencurigakan, tetapi belum tentu sisa agent.
+const SYSTEM_BIN_DIRS: &[&str] = &["/bin", "/usr/bin"];
 
 const KNOWN_HOME_DIRS: &[&str] = &["Applications", ".cargo/bin", ".local/bin"];
 
@@ -155,13 +159,15 @@ fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags 
     let orphan = p.own_user && adopted && p.age_secs > ORPHAN_MIN_AGE_SECS;
     let stray =
         orphan && !p.has_window && !p.autostart && !p.exe.as_deref().is_some_and(is_system_or_app);
+    let system_bin = p.exe.as_deref().is_some_and(is_system_bin);
     let is_dev = names(p).any(|n| DEV_PROCESSES.contains(&n.as_str()));
     ProcFlags {
         background,
         autostart: p.autostart,
         unknown: p.exe.as_deref().is_some_and(|e| !in_known_dir(e)),
         orphan,
-        agent_leftover: stray || (background && !p.ports.is_empty() && is_dev),
+        stray,
+        agent_leftover: (stray && !system_bin) || (background && !p.ports.is_empty() && is_dev),
         protected: refusal(p.pid, &p.name, p.exe.as_deref()).is_some(),
     }
 }
@@ -217,6 +223,11 @@ fn is_system_or_app(exe: &Path) -> bool {
         || cfg!(target_os = "macos")
             && dirs::home_dir()
                 .is_some_and(|h| is_inside(&exe, &h.join("Applications").to_string_lossy()))
+}
+
+fn is_system_bin(exe: &Path) -> bool {
+    let exe = path_key(&exe.to_string_lossy());
+    SYSTEM_BIN_DIRS.iter().any(|d| is_inside(&exe, d))
 }
 
 /// `exe` sudah berupa `path_key`.
@@ -1089,7 +1100,7 @@ mod tests {
             p.name = "helper".into();
             p.ports.clear();
             let f = classify(&p, true);
-            assert!(f.orphan && !f.agent_leftover, "{exe}");
+            assert!(f.orphan && !f.stray && !f.agent_leftover, "{exe}");
         }
         #[cfg(any(windows, target_os = "macos"))]
         assert!(is_system_or_app(Path::new("/applications/x.app/x")));
@@ -1102,7 +1113,7 @@ mod tests {
             p.name = "ssh-agent".into();
             p.ports.clear();
             let f = classify(&p, true);
-            assert!(f.orphan && !f.agent_leftover, "{exe}");
+            assert!(f.stray && !f.agent_leftover, "{exe}");
         }
         let mut p = with_exe("/usr/bin/python3");
         p.name = "python3".into();
@@ -1121,7 +1132,7 @@ mod tests {
         p.name = "X".into();
         p.ports.clear();
         let f = classify(&p, true);
-        assert!(f.orphan && !f.agent_leftover);
+        assert!(f.orphan && !f.stray && !f.agent_leftover);
     }
 
     #[test]
@@ -1137,7 +1148,8 @@ mod tests {
             let mut p = with_exe(exe.to_str().unwrap());
             p.name = "app".into();
             p.ports.clear();
-            assert!(classify(&p, true).agent_leftover, "{exe:?}");
+            let f = classify(&p, true);
+            assert!(f.stray && f.agent_leftover, "{exe:?}");
         }
     }
 
@@ -1147,11 +1159,29 @@ mod tests {
         p.name = "app".into();
         p.has_window = true;
         let f = classify(&p, true);
-        assert!(f.orphan && !f.agent_leftover);
+        assert!(f.orphan && !f.stray && !f.agent_leftover);
         p.has_window = false;
         p.autostart = true;
         let f = classify(&p, true);
-        assert!(f.orphan && !f.agent_leftover);
+        assert!(f.orphan && !f.stray && !f.agent_leftover);
+    }
+
+    #[test]
+    fn stray_shell_script_is_flagged_but_attached_windowed_or_foreign_is_not() {
+        let mut script = with_exe("/bin/bash");
+        script.name = "bash".into();
+        script.ports.clear();
+        assert!(classify(&script, true).stray);
+        let not_stray = |change: fn(&mut ProcInfo)| {
+            let mut p = script.clone();
+            change(&mut p);
+            !classify(&p, true).stray
+        };
+        assert!(not_stray(|p| p.ppid = Some(777)));
+        assert!(not_stray(|p| p.has_window = true));
+        assert!(not_stray(|p| p.autostart = true));
+        assert!(not_stray(|p| p.own_user = false));
+        assert!(not_stray(|p| p.age_secs = 30));
     }
 
     #[test]

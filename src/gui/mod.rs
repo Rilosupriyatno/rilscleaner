@@ -19,6 +19,8 @@ pub(crate) const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
 pub(crate) const AMBER: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 pub(crate) const RADIUS: f32 = 8.0;
 const SIDEBAR_WIDTH: f32 = 180.0;
+const CONTENT_MARGIN: f32 = 20.0;
+const MIN_WINDOW_WIDTH: f32 = 1080.0;
 
 /// Warna aksen pada posisi `t` (0 = teal, 1 = ungu).
 pub(crate) fn accent(t: f32) -> Color32 {
@@ -64,6 +66,18 @@ pub struct Confirm {
 struct OpenConfirm {
     confirm: Confirm,
     permanent: bool,
+    /// Fokus awal sudah diberikan ke "Batal".
+    focused: bool,
+}
+
+impl OpenConfirm {
+    fn new(confirm: Confirm) -> Self {
+        OpenConfirm {
+            confirm,
+            permanent: false,
+            focused: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,11 +133,13 @@ impl OpenConfirm {
             .rounding(RADIUS)
             .inner_margin(12.0)
             .show(ui, |ui| {
+                // Hanya baris yang terlihat yang digambar; daftarnya bisa ribuan.
+                let row = ui.text_style_height(&egui::TextStyle::Body);
                 egui::ScrollArea::vertical()
                     .max_height((screen_height - 320.0).clamp(80.0, 280.0))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for line in &c.lines {
+                    .show_rows(ui, row, c.lines.len(), |ui, range| {
+                        for line in &c.lines[range] {
                             ui.add(egui::Label::new(line).truncate());
                         }
                     });
@@ -149,6 +165,11 @@ impl OpenConfirm {
             .min_size(vec2(130.0, 34.0));
             let ok = ui.add(ok).clicked();
             let cancel = ui.add(egui::Button::new("Batal").min_size(vec2(90.0, 34.0)));
+            // Area baru dinonaktifkan selama satu frame pengukuran.
+            if !self.focused && cancel.enabled() {
+                cancel.request_focus();
+                self.focused = true;
+            }
             match (ok, cancel.clicked()) {
                 (_, true) => Some(Answer::Cancel),
                 (true, _) => Some(Answer::Ok),
@@ -364,7 +385,11 @@ impl eframe::App for App {
             });
         let mut request = None;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BACKGROUND).inner_margin(20.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(BACKGROUND)
+                    .inner_margin(CONTENT_MARGIN),
+            )
             .show(ctx, |ui| {
                 // Juga mencegah tombol di bawah dialog dipicu lewat keyboard.
                 if modal {
@@ -377,10 +402,7 @@ impl eframe::App for App {
                 }
             });
         if let Some(confirm) = request {
-            self.confirm = Some(OpenConfirm {
-                confirm,
-                permanent: false,
-            });
+            self.confirm = Some(OpenConfirm::new(confirm));
             ctx.request_repaint();
         } else if let Some(answer) = self.confirm.as_mut().and_then(|c| c.show(ctx))
             && let Some(open) = self.confirm.take()
@@ -465,7 +487,7 @@ pub fn run() -> eframe::Result<()> {
             .with_title("RilsCleaner")
             .with_app_id("rilscleaner")
             .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([1040.0, 560.0]),
+            .with_min_inner_size([MIN_WINDOW_WIDTH, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -487,17 +509,14 @@ mod tests {
 
     fn open(called: &Rc<Cell<Option<bool>>>) -> OpenConfirm {
         let called = called.clone();
-        OpenConfirm {
-            confirm: Confirm {
-                title: "Hentikan?".into(),
-                note: String::new(),
-                lines: vec!["node".into()],
-                permanent_toggle: true,
-                ok_label: "Hentikan".into(),
-                on_ok: Box::new(move |permanent| called.set(Some(permanent))),
-            },
-            permanent: false,
-        }
+        OpenConfirm::new(Confirm {
+            title: "Hentikan?".into(),
+            note: String::new(),
+            lines: vec!["node".into()],
+            permanent_toggle: true,
+            ok_label: "Hentikan".into(),
+            on_ok: Box::new(move |permanent| called.set(Some(permanent))),
+        })
     }
 
     fn press(key: egui::Key) -> egui::RawInput {
@@ -513,23 +532,40 @@ mod tests {
         }
     }
 
-    /// Aksi paksa tidak boleh jalan hanya karena user menekan Enter.
+    /// Fokus awal ada di "Batal": Enter membatalkan, tidak pernah menyetujui.
     #[test]
-    fn confirm_needs_an_explicit_choice() {
+    fn enter_and_escape_cancel() {
         let ctx = egui::Context::default();
         let called = Rc::new(Cell::new(None));
-        let mut dialog = open(&called);
-        let mut answers = Vec::new();
-        for input in [
-            egui::RawInput::default(),
-            press(egui::Key::Enter),
-            press(egui::Key::Escape),
-        ] {
-            let _ = ctx.run(input, |ctx| answers.push(dialog.show(ctx)));
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let mut dialog = open(&called);
+            let mut answer = None;
+            for input in [Default::default(), Default::default(), press(key)] {
+                assert_eq!(answer, None);
+                let _ = ctx.run(input, |ctx| answer = answer.or(dialog.show(ctx)));
+            }
+            assert_eq!(answer, Some(Answer::Cancel), "{key:?}");
+            assert_eq!(called.get(), None);
+            assert!(!dialog.permanent);
         }
-        assert_eq!(answers, [None, None, Some(Answer::Cancel)]);
-        assert_eq!(called.get(), None);
-        assert!(!dialog.permanent);
+    }
+
+    #[test]
+    fn long_list_draws_only_visible_lines() {
+        let shapes = |count| {
+            let ctx = egui::Context::default();
+            let mut dialog = open(&Rc::default());
+            dialog.confirm.lines = vec!["file".into(); count];
+            let mut shapes = 0;
+            for _ in 0..3 {
+                let out = ctx.run(Default::default(), |ctx| {
+                    dialog.show(ctx);
+                });
+                shapes = out.shapes.len();
+            }
+            shapes
+        };
+        assert_eq!(shapes(100_000), shapes(100));
     }
 
     /// egui mengingat ukuran dialog; dialog pendek tidak boleh mewarisi tinggi

@@ -9,8 +9,9 @@ use crate::util::human_size;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
@@ -20,6 +21,12 @@ const HISTORY: usize = 60;
 /// Penghentian bisa makan ~4 detik per proses, jadi dikerjakan bersamaan.
 const KILL_WORKERS: usize = 16;
 const MAX_FAILURE_TOASTS: usize = 3;
+/// Batas "Hentikan semua": lebih dari ini hampir pasti salah pilih.
+const MAX_BULK: usize = 50;
+const MIN_BULK_QUERY: usize = 3;
+
+const SAMPLER_DEAD: &str =
+    "Pembacaan proses berhenti karena kesalahan. Buka ulang RilsCleaner untuk memperbarui data.";
 
 const ROW_HEIGHT: f32 = 44.0;
 const HEADER_HEIGHT: f32 = 30.0;
@@ -32,7 +39,7 @@ enum Filter {
     Background,
     Autostart,
     Unknown,
-    Orphan,
+    Stray,
 }
 
 impl Filter {
@@ -59,9 +66,9 @@ impl Filter {
             "Berjalan dari lokasi yang tidak biasa",
         ),
         (
-            Filter::Orphan,
+            Filter::Stray,
             "Yatim",
-            "Proses induknya sudah tidak ada, termasuk skrip yang tertinggal",
+            "Skrip atau program tertinggal yang proses induknya sudah tidak ada",
         ),
     ];
 
@@ -72,7 +79,7 @@ impl Filter {
             Filter::Background => flags.background,
             Filter::Autostart => flags.autostart,
             Filter::Unknown => flags.unknown,
-            Filter::Orphan => flags.orphan,
+            Filter::Stray => flags.stray,
         }
     }
 }
@@ -90,7 +97,7 @@ enum Column {
 }
 
 impl Column {
-    /// Judul dan lebar; `Name` mengisi sisa ruang.
+    /// Judul dan lebar; `Name` dan `Label` berbagi sisa ruang.
     const ALL: [(Column, &str, f32); 8] = [
         (Column::Name, "Nama", 0.0),
         (Column::Pid, "PID", 50.0),
@@ -99,7 +106,7 @@ impl Column {
         (Column::Gpu, "GPU", 40.0),
         (Column::Port, "Port", 70.0),
         (Column::Age, "Umur", 68.0),
-        (Column::Label, "Label", 176.0),
+        (Column::Label, "Label", 0.0),
     ];
 
     fn is_number(self) -> bool {
@@ -121,17 +128,15 @@ impl Column {
             Column::Cpu => a.cpu.total_cmp(&b.cpu),
             Column::Mem => a.mem.cmp(&b.mem),
             Column::Gpu => a.gpu.unwrap_or(-1.0).total_cmp(&b.gpu.unwrap_or(-1.0)),
-            // Yang tidak membuka port selalu setelah yang membuka.
-            Column::Port => {
-                let port = |p: &ProcInfo| p.ports.iter().min().map_or(u32::MAX, |p| (*p).into());
-                port(a).cmp(&port(b))
-            }
+            Column::Port => a.ports.iter().min().cmp(&b.ports.iter().min()),
             Column::Age => a.age_secs.cmp(&b.age_secs),
             Column::Label => label_rank(&a.flags).cmp(&label_rank(&b.flags)),
         }
     }
 }
 
+/// Lebar kolom Label, tersempit dan terlebar.
+const LABEL_WIDTH: (f32, f32) = (114.0, 176.0);
 const ACTION_WIDTH: f32 = 116.0;
 const CELL_GAP: f32 = 14.0;
 
@@ -141,7 +146,7 @@ fn labels(f: &ProcFlags) -> Vec<(&'static str, Color32)> {
         (f.protected, "Terlindung", DIM),
         (f.agent_leftover, "Sisa agent", RED),
         (f.unknown, "Tidak dikenal", AMBER),
-        (f.orphan, "Yatim", Color32::from_rgb(0x60, 0xa5, 0xfa)),
+        (f.stray, "Yatim", Color32::from_rgb(0x60, 0xa5, 0xfa)),
         (
             f.autostart,
             "Auto-start",
@@ -159,7 +164,7 @@ fn label_rank(f: &ProcFlags) -> u8 {
     [
         f.agent_leftover,
         f.unknown,
-        f.orphan,
+        f.stray,
         f.autostart,
         f.background,
     ]
@@ -207,7 +212,11 @@ impl View {
             } else {
                 order
             };
-            order.then(a.pid.cmp(&b.pid))
+            // Ke arah mana pun, proses tanpa port selalu di akhir.
+            let no_port = |p: &ProcInfo| self.sort == Column::Port && p.ports.is_empty();
+            (no_port(a).cmp(&no_port(b)))
+                .then(order)
+                .then(a.pid.cmp(&b.pid))
         });
         rows
     }
@@ -221,11 +230,36 @@ impl View {
         }
     }
 
-    /// "Semua" tanpa pencarian berarti seluruh komputer; itu tidak pernah
-    /// boleh dihentikan sekaligus.
-    fn allows_bulk(&self) -> bool {
-        self.filter != Filter::All || !self.query.trim().is_empty()
+    /// Alasan `targets` tidak boleh dihentikan sekaligus. Filter yang mencakup
+    /// hampir seluruh komputer butuh pencarian yang cukup spesifik.
+    fn bulk_block(&self, targets: &[&ProcInfo]) -> Option<String> {
+        let narrow = matches!(
+            self.filter,
+            Filter::AgentLeftover | Filter::Stray | Filter::Autostart
+        );
+        let query = self.query.trim();
+        // "80" juga cocok dengan banyak perintah, jadi PID/port harus tepat
+        // untuk semua target.
+        let exact = !query.is_empty() && targets.iter().all(|p| is_exact(p, query));
+        if !narrow && query.chars().count() < MIN_BULK_QUERY && !exact {
+            Some(format!(
+                "Cari dulu: min. {MIN_BULK_QUERY} huruf, atau PID/port yang tepat"
+            ))
+        } else if targets.is_empty() {
+            Some("Tidak ada yang bisa dihentikan".into())
+        } else if targets.len() > MAX_BULK {
+            Some(format!(
+                "Maksimal {MAX_BULK} sekaligus, persempit pencarian"
+            ))
+        } else {
+            None
+        }
     }
+}
+
+/// `query` persis PID atau salah satu port proses ini.
+fn is_exact(p: &ProcInfo, query: &str) -> bool {
+    p.pid.to_string() == query || p.ports.iter().any(|port| port.to_string() == query)
 }
 
 /// `query` sudah huruf kecil.
@@ -233,8 +267,7 @@ fn matches_query(p: &ProcInfo, query: &str) -> bool {
     query.is_empty()
         || p.name.to_lowercase().contains(query)
         || p.cmd.to_lowercase().contains(query)
-        || p.pid.to_string() == query
-        || p.ports.iter().any(|port| port.to_string() == query)
+        || is_exact(p, query)
 }
 
 /// Pertahankan urutan `previous`; proses baru ditaruh di akhir.
@@ -328,8 +361,16 @@ fn result_toasts(results: &[(Target, KillOutcome)]) -> Vec<Toast> {
     toasts
 }
 
-/// Memblokir sampai semua target selesai.
-fn kill_all(targets: Vec<Target>) -> Vec<(Target, KillOutcome)> {
+/// Memblokir sampai semua target selesai. Setiap target selalu punya hasil,
+/// juga bila `kill` panik.
+fn kill_all(
+    targets: Vec<Target>,
+    kill: impl Fn(u32, u64) -> KillOutcome + Sync,
+) -> Vec<(Target, KillOutcome)> {
+    let kill = |t: &Target| {
+        catch_unwind(AssertUnwindSafe(|| kill(t.key.0, t.key.1)))
+            .unwrap_or_else(|_| KillOutcome::Failed("kesalahan internal".into()))
+    };
     let workers = targets.len().min(KILL_WORKERS);
     let queue = Mutex::new(targets.into_iter());
     let next = || queue.lock().ok()?.next();
@@ -339,7 +380,7 @@ fn kill_all(targets: Vec<Target>) -> Vec<(Target, KillOutcome)> {
                 s.spawn(|| {
                     std::iter::from_fn(next)
                         .map(|t| {
-                            let outcome = kill_process(t.key.0, t.key.1);
+                            let outcome = kill(&t);
                             (t, outcome)
                         })
                         .collect::<Vec<_>>()
@@ -371,6 +412,15 @@ fn sample_loop(tx: &SyncSender<Snapshot>, ctx: &egui::Context) {
     }
 }
 
+/// Bangunkan UI saat thread sampel berakhir, supaya kegagalannya terlihat.
+struct RepaintOnDrop(egui::Context);
+
+impl Drop for RepaintOnDrop {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
+
 #[derive(Default)]
 struct History(VecDeque<f32>);
 
@@ -388,6 +438,8 @@ pub struct Monitor {
     ctx: egui::Context,
     snapshots: Receiver<Snapshot>,
     snapshot: Option<Snapshot>,
+    /// Thread sampel mati; data di layar tidak akan diperbarui lagi.
+    sampler_dead: bool,
     cpu: History,
     mem: History,
     gpu: History,
@@ -405,12 +457,22 @@ impl Monitor {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tx, snapshots) = sync_channel(1);
         let thread_ctx = ctx.clone();
-        std::thread::spawn(move || sample_loop(&tx, &thread_ctx));
+        std::thread::spawn(move || {
+            let wake = RepaintOnDrop(thread_ctx);
+            // Dibuang sebelum `wake`: UI harus sudah melihat kanal terputus.
+            let tx = tx;
+            sample_loop(&tx, &wake.0);
+        });
+        Self::with_snapshots(ctx, snapshots)
+    }
+
+    fn with_snapshots(ctx: &egui::Context, snapshots: Receiver<Snapshot>) -> Self {
         let (kills_tx, kills) = channel();
         Monitor {
             ctx: ctx.clone(),
             snapshots,
             snapshot: None,
+            sampler_dead: false,
             cpu: History::default(),
             mem: History::default(),
             gpu: History::default(),
@@ -430,7 +492,19 @@ impl Monitor {
 
     /// Ambil hasil dari thread latar; mengembalikan toast untuk ditampilkan.
     pub fn poll(&mut self) -> Vec<Toast> {
-        while let Ok(s) = self.snapshots.try_recv() {
+        let mut toasts = Vec::new();
+        loop {
+            let s = match self.snapshots.try_recv() {
+                Ok(s) => s,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if !self.sampler_dead {
+                        self.sampler_dead = true;
+                        toasts.push(Toast::new(ToastKind::Error, SAMPLER_DEAD));
+                    }
+                    break;
+                }
+            };
             self.cpu.push(s.cpu_total / 100.0);
             self.mem.push(mem_fraction(&s));
             if let Some(gpu) = s.gpu_total {
@@ -438,7 +512,6 @@ impl Monitor {
             }
             self.snapshot = Some(s);
         }
-        let mut toasts = Vec::new();
         while let Ok(message) = self.kills.try_recv() {
             match message {
                 KillMessage::Started(keys) => self.stopping.extend(keys),
@@ -460,10 +533,19 @@ impl Monitor {
 
     /// Mengembalikan dialog yang harus dibuka, bila user meminta penghentian.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Confirm> {
-        ui.heading("Monitor");
+        ui.horizontal(|ui| {
+            ui.heading("Monitor");
+            if self.sampler_dead && self.snapshot.is_some() {
+                ui.label(egui::RichText::new(SAMPLER_DEAD).color(RED));
+            }
+        });
         ui.add_space(6.0);
         let Some(snapshot) = self.snapshot.take() else {
             ui.centered_and_justified(|ui| {
+                if self.sampler_dead {
+                    ui.label(egui::RichText::new(SAMPLER_DEAD).color(RED));
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Membaca daftar proses…");
@@ -530,7 +612,7 @@ impl Monitor {
                     targets.iter().map(|t| t.key).collect(),
                 ));
                 std::thread::spawn(move || {
-                    let _ = tx.send(KillMessage::Done(kill_all(targets)));
+                    let _ = tx.send(KillMessage::Done(kill_all(targets, kill_process)));
                     ctx.request_repaint();
                 });
             }),
@@ -586,7 +668,7 @@ impl Monitor {
                 }
             }
             let search = egui::TextEdit::singleline(&mut self.view.query)
-                .hint_text("Cari nama, PID, atau port")
+                .hint_text("Cari nama, PID, port, atau perintah")
                 .margin(egui::Margin::symmetric(12.0, 6.0))
                 .desired_width(f32::INFINITY);
             changed |= ui.add(search).changed();
@@ -596,27 +678,22 @@ impl Monitor {
 
     /// Ringkasan dan tombol massal; `true` bila tombolnya diklik.
     fn toolbar(&self, ui: &mut egui::Ui, rows: &[&ProcInfo]) -> bool {
-        let stoppable = self.stoppable(rows).len();
+        let targets = self.stoppable(rows);
+        let (stoppable, block) = (targets.len(), self.view.bulk_block(&targets));
         let size = vec2(ui.available_width(), 32.0);
         ui.allocate_ui_with_layout(
             size,
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let enabled = stoppable > 0 && self.view.allows_bulk();
                 let button = egui::Button::new(
                     egui::RichText::new("Hentikan semua yang terfilter").color(RED),
                 )
                 .fill(RED.gamma_multiply(0.12))
                 .stroke(Stroke::new(1.0_f32, RED.gamma_multiply(0.5)));
-                let why = if self.view.allows_bulk() {
-                    "Tidak ada proses yang bisa dihentikan di daftar ini"
-                } else {
-                    "Pilih filter atau ketik pencarian dulu"
-                };
-                let clicked = ui
-                    .add_enabled(enabled, button)
-                    .on_disabled_hover_text(why)
-                    .clicked();
+                let clicked = ui.add_enabled(block.is_none(), button).clicked();
+                if let Some(why) = block {
+                    ui.label(egui::RichText::new(why).size(12.5).color(AMBER));
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let total = rows.iter().map(|p| p.mem).sum();
                     ui.label(
@@ -657,7 +734,12 @@ impl Monitor {
         );
         if rows.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Tidak ada proses yang cocok. Aman!").color(DIM));
+                let text = if self.view.query.trim().is_empty() {
+                    "Tidak ada proses di kategori ini. Aman!"
+                } else {
+                    "Tidak ada proses yang cocok dengan pencarian."
+                };
+                ui.label(egui::RichText::new(text).color(DIM));
             });
             return None;
         }
@@ -783,10 +865,16 @@ fn cells(row: Rect) -> [Rect; Column::ALL.len()] {
     let gaps = CELL_GAP * Column::ALL.len() as f32;
     let fixed: f32 = Column::ALL.iter().map(|c| c.2).sum();
     let inner = row.shrink2(vec2(14.0, 0.0));
-    let name = (inner.width() - fixed - gaps - ACTION_WIDTH).max(80.0);
+    let spare = inner.width() - fixed - gaps - ACTION_WIDTH;
+    let label = (spare - 200.0).clamp(LABEL_WIDTH.0, LABEL_WIDTH.1);
+    let name = (spare - label).max(80.0);
     let mut x = inner.left();
     Column::ALL.map(|(column, _, width)| {
-        let width = if column == Column::Name { name } else { width };
+        let width = match column {
+            Column::Name => name,
+            Column::Label => label,
+            _ => width,
+        };
         let cell = Rect::from_min_size(pos2(x, row.top()), vec2(width, row.height()));
         x += width + CELL_GAP;
         cell
@@ -1009,6 +1097,7 @@ fn stop_button(ui: &egui::Ui, rect: Rect, id: egui::Id, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CONTENT_MARGIN, MIN_WINDOW_WIDTH, SIDEBAR_WIDTH};
     use super::*;
 
     fn proc(pid: u32, name: &str, mem: u64) -> ProcInfo {
@@ -1033,10 +1122,10 @@ mod tests {
     fn sample() -> Vec<ProcInfo> {
         let mut node = proc(30, "node", 5);
         node.flags.agent_leftover = true;
-        node.flags.orphan = true;
+        node.flags.stray = true;
         node.ports = vec![8765];
         let mut bash = proc(20, "Bash", 9);
-        bash.flags.orphan = true;
+        bash.flags.stray = true;
         bash.cmd = "/bin/bash /tmp/Loop.sh".into();
         vec![node, bash, proc(10, "init", 5)]
     }
@@ -1051,8 +1140,8 @@ mod tests {
         let find = |filter, query| pids(&view(filter, query, Column::Pid, false), &procs);
         assert_eq!(find(Filter::All, ""), [10, 20, 30]);
         assert_eq!(find(Filter::AgentLeftover, ""), [30]);
-        assert_eq!(find(Filter::Orphan, ""), [20, 30]);
-        assert_eq!(find(Filter::Orphan, " LOOP "), [20]);
+        assert_eq!(find(Filter::Stray, ""), [20, 30]);
+        assert_eq!(find(Filter::Stray, " LOOP "), [20]);
         assert_eq!(find(Filter::All, "8765"), [30]);
         assert_eq!(find(Filter::All, "10"), [10]);
         assert!(find(Filter::Autostart, "").is_empty());
@@ -1066,6 +1155,7 @@ mod tests {
         assert_eq!(sorted(Column::Mem, false), [10, 30, 20]);
         assert_eq!(sorted(Column::Name, false), [20, 10, 30]);
         assert_eq!(sorted(Column::Port, false), [30, 10, 20]);
+        assert_eq!(sorted(Column::Port, true), [30, 10, 20]);
         assert_eq!(sorted(Column::Label, true), [30, 20, 10]);
     }
 
@@ -1078,16 +1168,112 @@ mod tests {
         assert_eq!(rows, [2, 1, 0]);
     }
 
+    fn blocked(filter: Filter, query: &str, targets: &[ProcInfo]) -> bool {
+        let targets: Vec<_> = targets.iter().collect();
+        view(filter, query, Column::Mem, true)
+            .bulk_block(&targets)
+            .is_some()
+    }
+
     #[test]
-    fn bulk_needs_a_filter_or_search() {
-        assert!(!view(Filter::All, "  ", Column::Mem, true).allows_bulk());
-        assert!(view(Filter::All, "node", Column::Mem, true).allows_bulk());
-        assert!(view(Filter::Orphan, "", Column::Mem, true).allows_bulk());
+    fn narrow_filters_allow_bulk_without_search() {
+        for filter in [Filter::AgentLeftover, Filter::Stray, Filter::Autostart] {
+            assert!(!blocked(filter, "", &sample()), "{filter:?}");
+            assert!(!blocked(filter, "a", &sample()), "{filter:?}");
+            assert!(blocked(filter, "", &[]), "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn broad_filters_need_a_specific_search() {
+        let procs = sample();
+        for filter in [Filter::All, Filter::Background, Filter::Unknown] {
+            for query in ["", "   ", "a", " no ", "é1"] {
+                assert!(blocked(filter, query, &procs), "{filter:?} {query:?}");
+            }
+            assert!(!blocked(filter, "nod", &procs), "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn short_number_allows_bulk_only_when_every_target_matches_exactly() {
+        let mut web = proc(40, "nginx", 1);
+        web.ports = vec![80, 443];
+        assert!(!blocked(Filter::All, "80", &[web.clone()]));
+        assert!(!blocked(Filter::All, "40", &[web.clone()]));
+        // Proses kedua hanya cocok lewat isi perintahnya.
+        let mut other = proc(41, "tool", 1);
+        other.cmd = "tool --size 80".into();
+        assert!(blocked(Filter::All, "80", &[web, other]));
+    }
+
+    #[test]
+    fn bulk_is_capped() {
+        let procs: Vec<_> = (0..=MAX_BULK as u32)
+            .map(|i| proc(100 + i, "node", 1))
+            .collect();
+        for (filter, query) in [(Filter::AgentLeftover, ""), (Filter::All, "node")] {
+            assert!(!blocked(filter, query, &procs[..MAX_BULK]));
+            assert!(blocked(filter, query, &procs));
+        }
+    }
+
+    #[test]
+    fn columns_fit_before_the_button_at_minimum_width() {
+        let content = MIN_WINDOW_WIDTH - SIDEBAR_WIDTH - 2.0 * CONTENT_MARGIN;
+        for width in [content, 980.0, 1600.0] {
+            let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, ROW_HEIGHT));
+            let cells = cells(row);
+            for pair in cells.windows(2) {
+                assert!(pair[0].right() < pair[1].left(), "{width}");
+            }
+            let button = row.right() - 14.0 - ACTION_WIDTH;
+            assert!(cells[7].right() < button, "{width}");
+            assert!(cells[0].width() >= 130.0, "{width}");
+        }
+    }
+
+    #[test]
+    fn dead_sampler_is_reported_once() {
+        let (tx, rx) = sync_channel(1);
+        let mut monitor = Monitor::with_snapshots(&egui::Context::default(), rx);
+        assert!(monitor.poll().is_empty());
+        tx.send(Snapshot::default()).unwrap();
+        drop(tx);
+        assert_eq!(monitor.poll(), [Toast::new(ToastKind::Error, SAMPLER_DEAD)]);
+        assert!(monitor.sampler_dead && monitor.snapshot.is_some());
+        assert!(monitor.poll().is_empty());
+    }
+
+    #[test]
+    fn panicking_kill_still_clears_every_target() {
+        let (_tx, rx) = sync_channel(1);
+        let mut monitor = Monitor::with_snapshots(&egui::Context::default(), rx);
+        let targets: Vec<Target> = (0..40)
+            .map(|i| Target {
+                key: (i, 1),
+                name: "node".into(),
+            })
+            .collect();
+        let keys = targets.iter().map(|t| t.key).collect();
+        monitor.kills_tx.send(KillMessage::Started(keys)).unwrap();
+        monitor.poll();
+        assert_eq!(monitor.stopping.len(), 40);
+        let results = kill_all(targets, |pid, _| {
+            assert!(pid % 2 == 0, "sengaja panik");
+            KillOutcome::Stopped
+        });
+        monitor.kills_tx.send(KillMessage::Done(results)).unwrap();
+        let toasts = monitor.poll();
+        assert!(monitor.stopping.is_empty());
+        assert_eq!(toasts[0].text, "20 proses dihentikan");
+        assert_eq!(toasts[1].kind, ToastKind::Error);
     }
 
     #[test]
     fn bulk_skips_protected_and_already_stopping() {
-        let mut monitor = Monitor::new(&egui::Context::default());
+        let (_tx, rx) = sync_channel(1);
+        let mut monitor = Monitor::with_snapshots(&egui::Context::default(), rx);
         let mut procs = sample();
         procs[0].flags.protected = true;
         monitor.stopping.insert((20, 1000));
