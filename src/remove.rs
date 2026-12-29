@@ -193,13 +193,13 @@ fn is_volume(link_target: &Path) -> bool {
 /// Kegagalan lain, termasuk Finder yang tidak boleh dikendalikan (-1743) atau
 /// dibatalkan user (-128), tidak akan tertolong oleh hak admin.
 ///
-/// Finder memakai kode yang sama untuk penolakan perlindungan data macOS; tanpa
-/// Full Disk Access, itulah sebabnya di folder data aplikasi.
+/// Finder memakai kode yang sama untuk penolakan perlindungan data macOS. Di
+/// folder data aplikasi itulah sebabnya, kecuali Full Disk Access pasti ada.
 fn trash_reason(p: &Path, e: &trash::Error, access: impl Fn() -> FullDiskAccess) -> String {
     let denied = is_access_denied(e);
     let text = e.to_string();
     if is_privacy_protected(p)
-        && (text.contains(NOT_PERMITTED) || (denied && access() == FullDiskAccess::Denied))
+        && (text.contains(NOT_PERMITTED) || (denied && access() != FullDiskAccess::Granted))
     {
         MACOS_PROTECTED.to_string()
     } else if denied {
@@ -229,8 +229,13 @@ pub(crate) fn elevated_reason(p: &Path, error: &str) -> String {
     if is_privacy_protected(p) && own.iter().any(|line| line.contains(NOT_PERMITTED)) {
         return MACOS_PROTECTED.to_string();
     }
-    let reason = own.last().and_then(|line| line.rsplit_once(": "));
-    reason.map_or(error, |(_, why)| why).to_string()
+    match own.last().and_then(|line| line.rsplit_once(": ")) {
+        Some((_, why)) => why,
+        // Pesannya tentang path lain atau tentang seluruh perintah.
+        None if error.contains("(-128)") => "izin admin dibatalkan",
+        None => "gagal dihapus dengan izin admin",
+    }
+    .to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -965,8 +970,9 @@ mod tests {
             trash_reason(path, &e, || access)
         };
         let denied = "Izin tidak cukup. (-5000)";
-        use FullDiskAccess::{Denied, Granted};
+        use FullDiskAccess::{Denied, Granted, Unknown};
         assert_eq!(finder(data, denied, Denied), MACOS_PROTECTED);
+        assert_eq!(finder(data, denied, Unknown), MACOS_PROTECTED);
         assert_eq!(finder(data, denied, Granted), PERMISSION_DENIED);
         assert_eq!(finder(app, denied, Denied), PERMISSION_DENIED);
         let text = "Operation not permitted (1)";
@@ -987,9 +993,10 @@ mod tests {
         assert_eq!(reason(&format!("{root}/com.foo.Bar")), MACOS_PROTECTED);
         assert_eq!(reason("/opt/x"), "Read-only file system (1)");
         // Nama yang hanya berawalan sama bukan path yang sama.
-        assert_eq!(reason(&format!("{root}/com.foo.Ba")), error);
+        let generic = "gagal dihapus dengan izin admin";
+        assert_eq!(reason(&format!("{root}/com.foo.Ba")), generic);
         let canceled = "User canceled. (-128)";
         let data = PathBuf::from(format!("{root}/com.foo.Bar"));
-        assert_eq!(elevated_reason(&data, canceled), canceled);
+        assert_eq!(elevated_reason(&data, canceled), "izin admin dibatalkan");
     }
 }

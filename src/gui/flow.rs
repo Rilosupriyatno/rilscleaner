@@ -356,11 +356,11 @@ impl Outcome {
     /// Path yang sudah tidak ada: baru dihapus atau memang sudah hilang.
     pub fn gone(&self) -> HashSet<PathBuf> {
         let missing = |path: &&PathBuf| is_missing(path);
-        let failed = self.report.failed.iter().map(|(path, _)| path);
+        let left = self.report.failed.iter().chain(&self.report.refused);
         self.report
             .removed
             .iter()
-            .chain(failed.filter(missing))
+            .chain(left.map(|(path, _)| path).filter(missing))
             .cloned()
             .collect()
     }
@@ -482,14 +482,17 @@ fn elevation_offer(report: &RemoveReport, guard: Guard) -> Option<Ask> {
 fn remove_elevated(paths: &[PathBuf]) -> RemoveReport {
     let sizes: Vec<u64> = paths.iter().map(|p| path_size(p)).collect();
     let error = remove_paths_elevated(paths).err();
-    let reason = error.map_or("masih ada setelah dihapus".into(), |e| format!("{e:#}"));
+    let error = error.map(|e| format!("{e:#}"));
     let mut report = RemoveReport::default();
     for (path, size) in paths.iter().zip(sizes) {
         if is_missing(path) {
             report.freed_bytes += size;
             report.removed.push(path.clone());
         } else {
-            let reason = elevated_reason(path, &reason);
+            let reason = match &error {
+                Some(error) => elevated_reason(path, error),
+                None => "masih ada setelah dihapus".into(),
+            };
             report.failed.push((path.clone(), reason));
         }
     }
@@ -789,6 +792,23 @@ mod tests {
             ..Default::default()
         };
         assert!(elevation_offer(&report, accept()).is_none());
+    }
+
+    #[test]
+    fn refused_paths_that_vanished_count_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let [here, vanished] = ["ada", "hilang"].map(|name| dir.path().join(name));
+        std::fs::write(&here, "x").unwrap();
+        let plan = Plan {
+            batches: vec![vec![here, vanished.clone()]],
+            kills: Vec::new(),
+            guard: Arc::new(|paths| {
+                let reject = |p: &PathBuf| (p.clone(), "berubah".to_string());
+                paths.iter().map(reject).collect()
+            }),
+        };
+        let outcome = plan.run(Method::Permanent, permanent, |_, _| KillOutcome::Stopped);
+        assert_eq!(outcome.gone(), HashSet::from([vanished]));
     }
 
     #[test]

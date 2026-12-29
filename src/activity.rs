@@ -123,7 +123,11 @@ pub(crate) fn record_uninstaller(app: &str, result: &anyhow::Result<bool>) {
 /// Buka log di aplikasi bawaan; dibuat dulu bila belum ada.
 pub(crate) fn open_log() -> io::Result<()> {
     let path = log_path().ok_or_else(|| io::Error::other("folder home tidak diketahui"))?;
-    append(&path, "", MAX_BYTES)?;
+    {
+        // Tanpa kunci ini, dua rotasi bersamaan membuang log yang lama.
+        let _one_writer = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        append(&path, "", MAX_BYTES)?;
+    }
     crate::util::open_file(&path);
     Ok(())
 }
