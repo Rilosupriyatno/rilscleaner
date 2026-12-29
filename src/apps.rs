@@ -20,9 +20,9 @@ pub struct InstalledApp {
     pub id: Option<String>,
     /// Bundle, folder, atau file program; kosong bila tidak diketahui.
     pub location: PathBuf,
-    /// `location` hanya ditebak dari perintah uninstall atau ikon. Tebakan bisa
-    /// menunjuk aplikasi induk (Chrome, Steam), jadi hanya dipakai untuk
-    /// melindungi folder, tidak pernah untuk menghentikan proses atau menghapus.
+    /// `location` hanya ditebak dari perintah uninstall, ikon, atau `Exec`.
+    /// Tebakan bisa menunjuk aplikasi induk (Chrome, Steam), jadi tidak pernah
+    /// dihapus, dan hanya proses yang programnya persis sama yang dicocokkan.
     pub location_derived: bool,
     pub uninstaller: Option<String>,
     /// Selalu 0 dari `list_apps`; diisi pemanggil di thread latar.
@@ -679,10 +679,13 @@ fn parse_desktop(id: &str, text: &str) -> Option<InstalledApp> {
             _ => {}
         }
     }
+    let location = exec_program(exec).unwrap_or_default();
     Some(InstalledApp {
         name: name.filter(|n| !n.is_empty())?,
         id: Some(id.to_string()),
-        location: exec_program(exec).unwrap_or_default(),
+        // Program milik pengelola paket, atau milik browser untuk aplikasi web.
+        location_derived: !location.as_os_str().is_empty(),
+        location,
         ..Default::default()
     })
 }
@@ -1027,7 +1030,7 @@ pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Pat
     };
     let in_location = apps
         .iter()
-        .filter(|other| *other != app && !other.location.as_os_str().is_empty())
+        .filter(|other| !is_same_app(other, app) && !other.location.as_os_str().is_empty())
         .any(|o| contains(&o.location, path) || contains(path, &o.location));
     if in_location {
         return true;
@@ -1036,9 +1039,14 @@ pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Pat
     names.iter().any(|name| {
         let own = strength(app, name);
         apps.iter()
-            .filter(|other| *other != app)
+            .filter(|other| !is_same_app(other, app))
             .any(|other| strength(other, name).is_some_and(|s| Some(s) >= own))
     })
+}
+
+/// Aplikasi yang sama walau `size` salah satunya sudah dihitung.
+fn is_same_app(a: &InstalledApp, b: &InstalledApp) -> bool {
+    (&a.name, &a.id, &a.location) == (&b.name, &b.id, &b.location)
 }
 
 /// Yang boleh dihapus saat mencopot `app`: lokasinya dan `leftovers`. Semua
@@ -1061,39 +1069,36 @@ pub fn removable_paths(app: &InstalledApp, leftovers: &[PathBuf]) -> Vec<PathBuf
         .collect()
 }
 
-/// Buang lokasi tebakan yang sama dengan, atau memuat, lokasi aplikasi lain.
+/// Buang lokasi tebakan yang sama dengan, atau memuat, lokasi tercatat aplikasi
+/// lain. Sesama tebakan dibiarkan supaya foldernya tetap terlindungi.
 fn drop_shared_guesses(apps: &mut [InstalledApp]) {
-    let locations: Vec<PathBuf> = apps.iter().map(|a| a.location.clone()).collect();
-    for (i, app) in apps
-        .iter_mut()
-        .enumerate()
-        .filter(|(_, a)| a.location_derived)
-    {
-        let shared = locations
-            .iter()
-            .enumerate()
-            .any(|(j, l)| i != j && !l.as_os_str().is_empty() && contains(&app.location, l));
-        if shared {
+    let recorded: Vec<PathBuf> = apps
+        .iter()
+        .filter(|a| !a.location_derived && !a.location.as_os_str().is_empty())
+        .map(|a| a.location.clone())
+        .collect();
+    for app in apps.iter_mut().filter(|a| a.location_derived) {
+        if recorded.iter().any(|l| contains(&app.location, l)) {
             app.location = PathBuf::new();
             app.location_derived = false;
         }
     }
 }
 
-/// PID proses yang programnya berada di dalam lokasi aplikasi; kosong bila
-/// lokasinya hanya tebakan.
+/// PID proses yang programnya berada di dalam lokasi aplikasi. Untuk
+/// lokasi tebakan, hanya yang programnya persis sama.
 pub fn app_processes(app: &InstalledApp, procs: &[ProcInfo]) -> Vec<u32> {
-    if app.location_derived || app.location.as_os_str().is_empty() {
+    if app.location.as_os_str().is_empty() {
         return Vec::new();
     }
     let location = normalize(&app.location);
     // Lokasi seperti "/" atau "C:\Program Files" memuat aplikasi lain.
-    let shared = is_protected_path(&app.location).is_some();
+    let exact_only = app.location_derived || is_protected_path(&app.location).is_some();
     procs
         .iter()
         .filter(|p| {
             p.exe.as_deref().is_some_and(|exe| {
-                normalize(exe) == location || (!shared && contains(&app.location, exe))
+                normalize(exe) == location || (!exact_only && contains(&app.location, exe))
             })
         })
         .map(|p| p.pid)
@@ -1499,6 +1504,15 @@ mod tests {
             name: name.into(),
             id: id.map(String::from),
             ..Default::default()
+        }
+    }
+
+    /// Path absolut di OS mana pun; di Windows "/x" tanpa drive tidak absolut.
+    fn abs(path: &str) -> PathBuf {
+        if cfg!(windows) {
+            format!("C:{}", path.replace('/', "\\")).into()
+        } else {
+            path.into()
         }
     }
 
@@ -1915,6 +1929,85 @@ mod tests {
         assert!(!apps[1].location_derived);
     }
 
+    /// Dua aplikasi satu vendor yang menebak folder sama tetap melindunginya.
+    #[test]
+    fn equal_guesses_keep_protecting_their_folder() {
+        for name in ["Foo", "Bar"] {
+            let command = format!(r"C:\Users\a\AppData\Local\Acme\{name}-uninst.exe");
+            assert_eq!(
+                registry_location(name, "UninstallString", &command),
+                r"C:\Users\a\AppData\Local\Acme"
+            );
+        }
+        let dir = root_with(&["Acme/", "Lama/"]);
+        let mut apps = [app("Foo", None), app("Bar", None)];
+        for app in &mut apps {
+            app.location = dir.path().join("Acme");
+            app.location_derived = true;
+        }
+        drop_shared_guesses(&mut apps);
+        assert_eq!(orphans(&apps, &dir), ["Lama"]);
+        assert!(apps.iter().all(|a| removable_paths(a, &[]).is_empty()));
+    }
+
+    #[test]
+    fn desktop_exec_is_never_removable() {
+        let chrome = "/opt/google/chrome/google-chrome";
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=YouTube\n\
+             Exec={chrome} --profile-directory=Default --app-id=abc\n"
+        );
+        let pwa = parse_desktop("chrome-abc-Default", &text).unwrap();
+        assert_eq!(pwa.location, Path::new(chrome));
+        // Di macOS lokasi non-bundle memang ditolak, jadi periksa tandanya juga.
+        assert!(pwa.location_derived);
+        assert!(removable_paths(&pwa, &[]).is_empty());
+        let unknown = parse_desktop("x", "[Desktop Entry]\nName=X\nExec=env foo\n").unwrap();
+        assert!(!unknown.location_derived);
+    }
+
+    #[test]
+    fn derived_locations_match_only_the_exact_program() {
+        let proc = |pid, exe: &str| ProcInfo {
+            pid,
+            exe: Some(abs(exe)),
+            ..Default::default()
+        };
+        let procs = [
+            proc(1001, "/opt/foo/foo"),
+            proc(1002, "/opt/foo/foo-helper"),
+            proc(1003, "/opt/foo/foo/sub"),
+        ];
+        let mut foo = app("Foo", None);
+        foo.location_derived = true;
+        assert!(app_processes(&foo, &procs).is_empty());
+        foo.location = abs("/opt/foo/foo");
+        assert_eq!(app_processes(&foo, &procs), [1001]);
+        // Tebakan Windows berupa folder, jadi tidak pernah sama dengan program.
+        foo.location = abs("/opt/foo");
+        assert!(app_processes(&foo, &procs).is_empty());
+    }
+
+    #[test]
+    fn an_app_with_a_computed_size_is_still_itself() {
+        let mut listed = bar();
+        listed.location = "/x/Bar.app".into();
+        let sized = InstalledApp {
+            size: 42,
+            ..listed.clone()
+        };
+        let own = Path::new("/x/com.foo.Bar");
+        assert!(!is_claimed_by_other(&sized, &[listed.clone()], own));
+        assert!(!is_claimed_by_other(
+            &sized,
+            &[listed.clone()],
+            &sized.location
+        ));
+        let mut copy = listed;
+        copy.location = "/y/Bar.app".into();
+        assert!(is_claimed_by_other(&sized, &[copy], own));
+    }
+
     #[test]
     fn shared_folders_are_never_derived_as_a_location() {
         for value in [
@@ -2166,7 +2259,7 @@ mod tests {
     fn app_processes_are_inside_location() {
         let proc = |pid, exe: &str| ProcInfo {
             pid,
-            exe: Some(exe.into()),
+            exe: Some(abs(exe)),
             ..Default::default()
         };
         let procs = [
@@ -2180,11 +2273,11 @@ mod tests {
         ];
         let mut foo = app("Foo", None);
         assert!(app_processes(&foo, &procs).is_empty());
-        foo.location = "/".into();
+        foo.location = abs("/");
         assert!(app_processes(&foo, &procs).is_empty());
-        foo.location = "/Applications/Foo.app".into();
+        foo.location = abs("/Applications/Foo.app");
         assert_eq!(app_processes(&foo, &procs), [1001]);
-        foo.location = "/Applications/Other.app/Contents/MacOS/Foo".into();
+        foo.location = abs("/Applications/Other.app/Contents/MacOS/Foo");
         assert_eq!(app_processes(&foo, &procs), [1003]);
     }
 
