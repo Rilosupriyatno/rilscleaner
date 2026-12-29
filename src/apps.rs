@@ -1,0 +1,1526 @@
+//! Daftar aplikasi terpasang, sisa filenya, dan sisa aplikasi yang sudah
+//! dihapus.
+//!
+//! Dua arah kehati-hatian: `is_leftover_of` hanya cocok bila persis, karena
+//! salah cocok berarti menghapus data aplikasi lain. Sebaliknya, sisa yatim
+//! menyisihkan semua yang mungkin masih berhubungan dengan aplikasi terpasang.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::procs::ProcInfo;
+use crate::safety::{is_protected_path, normalize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    /// Bundle id (macOS), nama file `.desktop` (Linux); kosong di Windows.
+    pub id: Option<String>,
+    /// Bundle, folder, atau file program; kosong bila tidak diketahui.
+    pub location: PathBuf,
+    pub uninstaller: Option<String>,
+    /// Selalu 0 dari `list_apps`; diisi pemanggil di thread latar.
+    pub size: u64,
+}
+
+/// Sisa yang tampaknya milik aplikasi yang sudah tidak terpasang. Ini
+/// perkiraan, jadi jangan dicentang secara bawaan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanLeftover {
+    pub path: PathBuf,
+    /// Selalu 0 dari `find_orphan_leftovers`; diisi pemanggil.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Nama yang terlalu umum untuk menunjuk satu aplikasi.
+const GENERIC_NAMES: &[&str] = &[
+    "agent",
+    "app",
+    "application",
+    "applications",
+    "apps",
+    "backup",
+    "cache",
+    "caches",
+    "client",
+    "common",
+    "config",
+    "crashpad",
+    "data",
+    "databases",
+    "default",
+    "desktop",
+    "electron",
+    "extension",
+    "github",
+    "gitlab",
+    "helper",
+    "installer",
+    "launcher",
+    "local",
+    "logs",
+    "macos",
+    "plugins",
+    "service",
+    "settings",
+    "setup",
+    "shared",
+    "storage",
+    "support",
+    "uninstall",
+    "uninstaller",
+    "update",
+    "updater",
+    "user",
+];
+
+/// Folder vendor dipakai bersama banyak produknya, jadi tidak pernah dianggap
+/// milik satu aplikasi; hanya isinya yang dicocokkan.
+const SHARED_VENDORS: &[&str] = &[
+    "adobe",
+    "amazon",
+    "apple",
+    "autodesk",
+    "facebook",
+    "google",
+    "intel",
+    "jetbrains",
+    "microsoft",
+    "mozilla",
+    "nvidia",
+    "nvidia corporation",
+    "oracle",
+    "samsung",
+    "tencent",
+];
+
+/// Penanda komponen vendor yang dipakai bersama semua produknya.
+const SHARED_COMPONENTS: &[&str] = &[
+    "update",
+    "keystone",
+    "shared",
+    "syncreporter",
+    "oneauth",
+    "entrabroker",
+];
+
+/// Milik sistem operasi atau pustaka yang dipakai banyak aplikasi.
+const SYSTEM_ENTRIES: &[&str] = &[
+    ".cfusertextencoding",
+    ".ds_store",
+    ".localized",
+    "desktop.ini",
+    // macOS
+    "addressbook",
+    "animoji",
+    "app store",
+    "appanalytics",
+    "appsubscriptions",
+    "appsubscriptionsconfiguration",
+    "askpermissiond",
+    "assistant",
+    "audio",
+    "audiounitcache",
+    "baseband",
+    "btserver",
+    "byhost",
+    "callhistorydb",
+    "callhistorytransactions",
+    "categories",
+    "clouddocs",
+    "cloudkit",
+    "colorsync",
+    "contactsd",
+    "controlcenter",
+    "coresimulator",
+    "crashreporter",
+    "desktop pictures",
+    "diagnosticreports",
+    "differentialprivacy",
+    "directoryservice",
+    "diskimages",
+    "executorchcoreml",
+    "familycircle",
+    "familycircled",
+    "fileprovider",
+    "gamekit",
+    "geoservices",
+    "homeenergyd",
+    "icdd",
+    "icloud",
+    "icloudmailagent",
+    "identityservicesd",
+    "ilifemediabrowser",
+    "intelligenceflow",
+    "jetpackcache",
+    "knowledge",
+    "livefsd",
+    "locationaccessstored",
+    "logging",
+    "mbuseragent",
+    "networkserviceproxy",
+    "no_backup",
+    "opendirectory",
+    "passkit",
+    "privacypreservingmeasurement",
+    "proapps",
+    "remote-configuration",
+    "script editor",
+    "sesstorage",
+    "sirittsservice",
+    "ssu",
+    "syncservices",
+    "systemconfiguration",
+    "temporaryitems",
+    "tipsd",
+    "webpush",
+    "xsan",
+    // Windows
+    "amd",
+    "application data",
+    "comms",
+    "connecteddevicesplatform",
+    "crashdumps",
+    "d3dscache",
+    "diagnostics",
+    "documents",
+    "elevateddiagnostics",
+    "history",
+    "inetcache",
+    "package cache",
+    "packages",
+    "peerdistrepub",
+    "placeholdertilelogofolder",
+    "programs",
+    "publishers",
+    "realtek",
+    "regid.1991-06.com.microsoft",
+    "softwaredistribution",
+    "squirreltemp",
+    "ssh",
+    "start menu",
+    "temp",
+    "templates",
+    "temporary internet files",
+    "usoprivate",
+    "usoshared",
+    "virtualstore",
+    "windows",
+    "windowsapps",
+    "windowsholographicdevices",
+    // Linux
+    "autostart",
+    "backgrounds",
+    "bash-completion",
+    "cinnamon",
+    "dbus-1",
+    "dconf",
+    "environment.d",
+    "evolution",
+    "fcitx",
+    "fcitx5",
+    "flatpak",
+    "folks",
+    "fontconfig",
+    "fonts",
+    "glib-2.0",
+    "gnome",
+    "goa-1.0",
+    "gstreamer-1.0",
+    "gtk-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "gvfs-metadata",
+    "ibus",
+    "icons",
+    "kde",
+    "kde.org",
+    "kdedefaults",
+    "keyrings",
+    "kscreen",
+    "kwalletd",
+    "lightdm",
+    "man",
+    "menus",
+    "mesa_shader_cache",
+    "mesa_shader_cache_db",
+    "mime",
+    "nautilus",
+    "pipewire",
+    "pulse",
+    "sddm",
+    "snap",
+    "sounds",
+    "systemd",
+    "themes",
+    "thumbnails",
+    "tracker3",
+    "trash",
+    "vulkan",
+    "wireplumber",
+    "x11",
+    "xdg-desktop-portal",
+    "xfce4",
+    "xorg",
+    // Pustaka dan cache alat dev yang dipakai bersama
+    ".wrangler",
+    "chromium-browser-snapshots",
+    "com.facebook.family",
+    "com.firebase.firinstallations",
+    "com.plausiblelabs.crashreporter.data",
+    "firebase-heartbeat",
+    "go-build",
+    "google-heartbeat-storage",
+    "google-sdks-events",
+    "homebrew",
+    "io.sentry",
+    "jna",
+    "ms-playwright",
+    "node-gyp",
+    "pip",
+    "python",
+    "sentrycrash",
+    "typescript",
+];
+
+const SYSTEM_PREFIXES: &[&str] = &[
+    ".globalpreferences",
+    ".siri",
+    "gnome-",
+    "homebrew.mxcl.",
+    "is.workflow.", // Shortcuts, dari sebelum dibeli Apple
+    "org.cups.",
+    "org.freedesktop.",
+    "org.gnome.",
+    "org.kde.",
+    "org.sparkle-project.",
+    "plasma-",
+    "systemgroup.",
+];
+
+/// Aplikasi terpasang, urut nama. `size` belum dihitung.
+pub fn list_apps() -> Vec<InstalledApp> {
+    let mut apps = platform_apps();
+    let mut seen = HashSet::new();
+    apps.retain(|a| seen.insert((a.name.clone(), a.id.clone(), a.location.clone())));
+    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.location.clone()));
+    apps
+}
+
+#[cfg(target_os = "macos")]
+fn platform_apps() -> Vec<InstalledApp> {
+    let user = dirs::home_dir().map(|h| h.join("Applications"));
+    [Some("/Applications".into()), user]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir: PathBuf| apps_in(&dir))
+        .collect()
+}
+
+/// Bundle langsung di `dir` dan di dalam folder biasa satu tingkat di bawahnya
+/// (mis. `Utilities` atau folder suite).
+#[cfg(target_os = "macos")]
+fn apps_in(dir: &Path) -> Vec<InstalledApp> {
+    let is_bundle = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    children(dir)
+        .into_iter()
+        .flat_map(|p| {
+            if is_bundle(&p) {
+                vec![p]
+            } else if is_real_dir(&p) {
+                children(&p).into_iter().filter(|c| is_bundle(c)).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        // Safari di /Applications hanya link ke volume sistem.
+        .filter(|p| {
+            p.canonicalize()
+                .is_ok_and(|real| !real.starts_with("/System"))
+        })
+        .filter_map(|location| {
+            Some(InstalledApp {
+                name: location.file_stem()?.to_string_lossy().into_owned(),
+                id: bundle_string(&location, "CFBundleIdentifier"),
+                location,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_string(bundle: &Path, key: &str) -> Option<String> {
+    let info = [
+        bundle.join("Contents/Info.plist"),
+        bundle.join("Info.plist"),
+    ]
+    .into_iter()
+    .chain(
+        // Aplikasi iPhone/iPad menyimpan bundle aslinya di `Wrapper`.
+        children(&bundle.join("Wrapper"))
+            .into_iter()
+            .map(|p| p.join("Info.plist")),
+    )
+    .find(|p| p.is_file())?;
+    let info = plist::Value::from_file(info).ok()?;
+    let value = info.as_dictionary()?.get(key)?.as_string()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+#[cfg(windows)]
+fn platform_apps() -> Vec<InstalledApp> {
+    use winreg::enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    };
+    const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    // Aplikasi 32-bit terdaftar di tampilan registry yang terpisah.
+    let views = [
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, 0),
+    ];
+    let mut apps = Vec::new();
+    for (root, view) in views {
+        let root = winreg::RegKey::predef(root);
+        let Ok(list) = root.open_subkey_with_flags(UNINSTALL, KEY_READ | view) else {
+            continue;
+        };
+        for key in list.enum_keys().flatten() {
+            let Ok(key) = list.open_subkey_with_flags(&key, KEY_READ | view) else {
+                continue;
+            };
+            let text = |name: &str| {
+                let value = key.get_value::<String, _>(name).ok()?;
+                let value = value.trim().trim_matches('"').trim();
+                (!value.is_empty()).then(|| value.to_string())
+            };
+            // Komponen dan pembaruan tidak tampil di daftar aplikasi Windows.
+            let component = key
+                .get_value::<u32, _>("SystemComponent")
+                .is_ok_and(|v| v == 1)
+                || text("ParentKeyName").is_some();
+            let Some(name) = text("DisplayName").filter(|_| !component) else {
+                continue;
+            };
+            apps.push(InstalledApp {
+                name,
+                id: None,
+                location: text("InstallLocation")
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                // Tanda kutipnya bagian dari perintah.
+                uninstaller: key
+                    .get_value::<String, _>("UninstallString")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                size: 0,
+            });
+        }
+    }
+    apps
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn platform_apps() -> Vec<InstalledApp> {
+    use crate::util::output_of;
+    // Daftar flatpak/snap bisa lambat saat layanannya baru bangun.
+    const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let user = dirs::home_dir().map(|h| h.join(".local/share/applications"));
+    let mut apps: Vec<InstalledApp> = [Some("/usr/share/applications".into()), user]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir: PathBuf| children(&dir))
+        .filter(|p| p.extension().is_some_and(|e| e == "desktop"))
+        .filter_map(|p| {
+            let id = p.file_stem()?.to_string_lossy().into_owned();
+            parse_desktop(&id, &fs::read_to_string(&p).ok()?)
+        })
+        .collect();
+    let flatpak = output_of(
+        "flatpak",
+        &["list", "--app", "--columns=application"],
+        LIST_TIMEOUT,
+    );
+    apps.extend(parse_flatpak(&flatpak.unwrap_or_default()));
+    let snap = output_of("snap", &["list"], LIST_TIMEOUT);
+    apps.extend(parse_snap(&snap.unwrap_or_default()));
+    apps
+}
+
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn parse_desktop(id: &str, text: &str) -> Option<InstalledApp> {
+    let main = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['));
+    let (mut name, mut exec) = (None, "");
+    for (key, value) in main.filter_map(|l| l.split_once('=')) {
+        match (key.trim(), value.trim()) {
+            ("Hidden", "true") => return None,
+            ("Type", kind) if kind != "Application" => return None,
+            ("Name", value) => name = Some(value.to_string()),
+            ("Exec", value) => exec = value,
+            _ => {}
+        }
+    }
+    Some(InstalledApp {
+        name: name.filter(|n| !n.is_empty())?,
+        id: Some(id.to_string()),
+        location: exec_program(exec).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+/// Program dari baris `Exec`, atau `None` bila itu hanya perantara: memakai
+/// `python3` sebagai lokasi akan mencakup semua proses Python.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn exec_program(exec: &str) -> Option<PathBuf> {
+    const WRAPPERS: &[&str] = &[
+        "bash",
+        "dbus-launch",
+        "electron",
+        "env",
+        "flatpak",
+        "gjs",
+        "gtk-launch",
+        "java",
+        "node",
+        "perl",
+        "pkexec",
+        "python",
+        "ruby",
+        "sh",
+        "snap",
+        "steam",
+        "sudo",
+        "wine",
+        "xdg-open",
+    ];
+    let program = match exec.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => exec.split_whitespace().next()?,
+    };
+    let base = Path::new(program).file_name()?.to_string_lossy();
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if WRAPPERS.contains(&base) {
+        return None;
+    }
+    let program = Path::new(program);
+    if program.is_absolute() || program.has_root() {
+        return Some(program.to_path_buf());
+    }
+    command_dirs()
+        .iter()
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+}
+
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn parse_flatpak(list: &str) -> Vec<InstalledApp> {
+    let user = dirs::home_dir().map(|h| h.join(".local/share/flatpak/app"));
+    let bases = [Some(PathBuf::from("/var/lib/flatpak/app")), user];
+    list.lines()
+        .map(str::trim)
+        .filter(|id| id.contains('.'))
+        .map(|id| InstalledApp {
+            name: id.rsplit('.').next().unwrap_or(id).to_string(),
+            id: Some(id.to_string()),
+            location: bases
+                .iter()
+                .flatten()
+                .map(|base| base.join(id))
+                .find(|p| p.is_dir())
+                .unwrap_or_default(),
+            uninstaller: Some(format!("flatpak uninstall {id}")),
+            size: 0,
+        })
+        .collect()
+}
+
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn parse_snap(list: &str) -> Vec<InstalledApp> {
+    list.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let name = line.split_whitespace().next()?;
+            let notes = line.split_whitespace().last()?;
+            // Snap dasar dibutuhkan snap lain.
+            if notes
+                .split(',')
+                .any(|n| matches!(n, "base" | "core" | "snapd" | "gadget" | "kernel"))
+            {
+                return None;
+            }
+            let location = Path::new("/snap").join(name);
+            Some(InstalledApp {
+                name: name.to_string(),
+                id: Some(name.to_string()),
+                location: if location.is_dir() {
+                    location
+                } else {
+                    PathBuf::new()
+                },
+                uninstaller: Some(format!("snap remove {name}")),
+                size: 0,
+            })
+        })
+        .collect()
+}
+
+/// Folder tempat aplikasi biasa menyimpan datanya.
+pub fn leftover_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(library) = dirs::home_dir().map(|h| h.join("Library")) {
+            roots.extend(
+                [
+                    "Application Support",
+                    "Caches",
+                    "Preferences",
+                    "Logs",
+                    "Saved Application State",
+                    "Containers",
+                    "Group Containers",
+                    "HTTPStorages",
+                    "WebKit",
+                    "LaunchAgents",
+                ]
+                .map(|d| library.join(d)),
+            );
+        }
+        roots.extend(
+            [
+                "Application Support",
+                "Caches",
+                "LaunchAgents",
+                "LaunchDaemons",
+                "Preferences",
+            ]
+            .map(|d| Path::new("/Library").join(d)),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let local = var("LOCALAPPDATA");
+        let programs = local.as_ref().map(|l| l.join("Programs"));
+        roots.extend(
+            [var("APPDATA"), local, var("PROGRAMDATA"), programs]
+                .into_iter()
+                .flatten()
+                .filter(|p| p.is_absolute()),
+        );
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if let Some(home) = dirs::home_dir() {
+        roots.extend([".config", ".local/share", ".cache", ".var/app"].map(|d| home.join(d)));
+    }
+    roots
+}
+
+/// Apakah entri bernama `candidate_name` pasti milik `app`: sama dengan bundle
+/// id atau turunannya (`id.xxx`), atau sama persis dengan nama aplikasi tanpa
+/// memandang huruf besar-kecil dan pemisah. Tidak pernah substring.
+pub fn is_leftover_of(app: &InstalledApp, candidate_name: &str) -> bool {
+    matches_id(app, candidate_name) || matches_name(app, candidate_name)
+}
+
+fn matches_id(app: &InstalledApp, candidate: &str) -> bool {
+    let Some(id) = app.id.as_deref() else {
+        return false;
+    };
+    let candidate = strip_group(candidate);
+    if candidate == id {
+        return is_distinctive(id);
+    }
+    // "com.foo" sebagai awalan akan mencakup semua produk vendornya.
+    id.split('.').count() >= 3
+        && candidate
+            .strip_prefix(id)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn matches_name(app: &InstalledApp, candidate: &str) -> bool {
+    is_distinctive(&app.name)
+        && !is_system_entry(candidate)
+        && squash(candidate) == squash(&app.name)
+}
+
+/// Cukup khas untuk menunjuk satu aplikasi.
+fn is_distinctive(name: &str) -> bool {
+    let squashed = squash(name);
+    squashed.chars().count() >= 3
+        && !GENERIC_NAMES.contains(&squashed.as_str())
+        && !SHARED_VENDORS.contains(&name.to_lowercase().as_str())
+}
+
+fn squash(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Buang awalan Group Containers: `TEAMID1234.` dan `group.`, urutan mana pun.
+fn strip_group(name: &str) -> &str {
+    let without_team = |name| match str::split_once(name, '.') {
+        Some((team, rest)) if is_team_id(team) => rest,
+        _ => name,
+    };
+    let name = without_team(name);
+    name.strip_prefix("group.").map_or(name, without_team)
+}
+
+fn is_team_id(text: &str) -> bool {
+    text.len() == 10
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Sisa milik `app` di anak langsung tiap root dan satu tingkat di bawahnya.
+///
+/// Di tingkat kedua, nama saja baru dipercaya bila induknya folder vendor
+/// aplikasi itu (`Google/Chrome`). Lokasi aplikasinya sendiri tidak termasuk.
+/// Aplikasi lain tidak diketahui di sini: saring dengan `is_claimed_by_other`.
+pub fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let vendor = app
+        .id
+        .as_deref()
+        .filter(|id| id.split('.').count() >= 3)
+        .and_then(|id| id.split('.').nth(1))
+        .map(squash);
+    let app_name = squash(&app.name);
+    let mut found = Vec::new();
+    for root in roots {
+        for path in children(root) {
+            let name = file_name(&path);
+            if is_leftover_of(app, &name) {
+                found.push(path);
+                continue;
+            }
+            let lower = name.to_lowercase();
+            if lower.starts_with("com.apple.") || is_sandbox_root(root) || !is_real_dir(&path) {
+                continue;
+            }
+            let parent = squash(&name);
+            for child in children(&path) {
+                let name = file_name(&child);
+                let in_vendor = vendor.as_ref() == Some(&parent) && matches_name(app, &name);
+                let vendor_and_name = is_distinctive(&app.name)
+                    && !squash(&name).is_empty()
+                    && format!("{parent}{}", squash(&name)) == app_name;
+                if matches_id(app, &name) || in_vendor || vendor_and_name {
+                    found.push(child);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    found.retain(|p| {
+        let is_root = roots.iter().any(|r| contains(p, r));
+        let is_app = !app.location.as_os_str().is_empty() && contains(&app.location, p);
+        !is_root && !is_app && is_protected_path(p).is_none() && seen.insert(normalize(p))
+    });
+    found
+}
+
+/// Apakah `path` lebih tepat (atau sama tepatnya) dianggap milik aplikasi lain
+/// di `apps`. Misalnya `com.google.Chrome.canary` cocok dengan Chrome sebagai
+/// turunan id, padahal milik Chrome Canary bila itu terpasang.
+pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Path) -> bool {
+    let name = file_name(path);
+    let strength = |a: &InstalledApp| {
+        if matches_name(a, &name) {
+            Some(usize::MAX)
+        } else if matches_id(a, &name) {
+            a.id.as_ref().map(String::len)
+        } else {
+            None
+        }
+    };
+    let own = strength(app);
+    apps.iter()
+        .filter(|other| *other != app)
+        .any(|other| strength(other).is_some_and(|s| Some(s) >= own))
+}
+
+/// PID proses yang programnya berada di dalam lokasi aplikasi.
+pub fn app_processes(app: &InstalledApp, procs: &[ProcInfo]) -> Vec<u32> {
+    if app.location.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let location = normalize(&app.location);
+    // Lokasi seperti "/" atau "C:\Program Files" memuat aplikasi lain.
+    let shared = is_protected_path(&app.location).is_some();
+    procs
+        .iter()
+        .filter(|p| {
+            p.exe.as_deref().is_some_and(|exe| {
+                normalize(exe) == location || (!shared && contains(&app.location, exe))
+            })
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// Entri milik sistem operasi, folder vendor bersama, atau pustaka bersama.
+pub fn is_system_entry(name: &str) -> bool {
+    let lower = strip_group(name).to_lowercase();
+    let stem = stem(&lower);
+    let known = |n: &str| SYSTEM_ENTRIES.contains(&n) || SHARED_VENDORS.contains(&n);
+    known(&lower)
+        || known(stem)
+        || stem == "com.apple"
+        || lower.starts_with("com.apple.")
+        || lower.contains(".com.apple.")
+        || SYSTEM_PREFIXES.iter().any(|p| lower.starts_with(p))
+        // Paket npm menyimpan pengaturannya di "<paket>-nodejs".
+        || lower.ends_with("-nodejs")
+        // Container ber-UUID tidak menyebut pemiliknya.
+        || is_uuid(&lower)
+}
+
+fn is_uuid(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Anak langsung tiap root yang tampaknya milik aplikasi yang sudah dihapus,
+/// urut ukuran terbesar (semuanya masih 0) lalu path.
+///
+/// Dilewati: apa pun yang mungkin berhubungan dengan `apps`, entri sistem,
+/// nama perintah yang terpasang, symlink, file lepas tanpa nama gaya bundle id,
+/// dan path terlindung.
+pub fn find_orphan_leftovers(apps: &[InstalledApp], roots: &[PathBuf]) -> Vec<OrphanLeftover> {
+    let installed = Installed::new(apps);
+    let commands = command_dirs();
+    let system_apps = system_app_names();
+    let mut seen = HashSet::new();
+    let mut found: Vec<OrphanLeftover> = roots
+        .iter()
+        .flat_map(|root| children(root))
+        .filter_map(|path| {
+            let name = file_name(&path);
+            let meta = path.symlink_metadata().ok()?;
+            let reverse_dns = is_reverse_dns(&name);
+            let candidate = !meta.is_symlink()
+                && (meta.is_dir() || reverse_dns)
+                && is_distinctive(&name)
+                && !is_system_entry(&name)
+                && !system_apps.contains(&squash(&name))
+                && !installed.may_own(&name)
+                && !is_command(command_name(&name), &commands)
+                && !is_live_launch_job(&path)
+                && !roots.iter().any(|r| contains(&path, r))
+                && !installed.overlaps(&path)
+                && is_protected_path(&path).is_none()
+                && seen.insert(normalize(&path));
+            candidate.then(|| OrphanLeftover {
+                size: 0,
+                modified: meta.modified().ok(),
+                path,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    found
+}
+
+/// Ciri aplikasi terpasang untuk menyisihkan entri yang mungkin miliknya.
+struct Installed<'a> {
+    apps: &'a [InstalledApp],
+    /// Id aplikasi dan komponen di dalam bundle-nya, huruf kecil.
+    ids: HashSet<String>,
+    /// Nama aplikasi yang sudah di-`squash`.
+    names: HashSet<String>,
+    /// Bagian id yang khas, misalnya `tailscale` dari `io.tailscale.ipn`.
+    segments: HashSet<String>,
+}
+
+impl<'a> Installed<'a> {
+    fn new(apps: &'a [InstalledApp]) -> Self {
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for app in apps {
+            ids.extend(app.id.as_ref().map(|id| id.to_lowercase()));
+            names.insert(squash(&app.name));
+            // "Foo 2.1 (x64)" menyimpan datanya di "Foo".
+            names.insert(squash(bare_name(&app.name)));
+            #[cfg(target_os = "macos")]
+            if !app.location.as_os_str().is_empty() {
+                names.extend(bundle_string(&app.location, "CFBundleName").map(|n| squash(&n)));
+                ids.extend(embedded_ids(&app.location));
+            }
+        }
+        let segments = ids
+            .iter()
+            .flat_map(|id| id.split('.').skip(1))
+            .map(squash)
+            .filter(|s| is_word(s))
+            .collect();
+        names.retain(|n| is_word(n));
+        Self {
+            apps,
+            ids,
+            names,
+            segments,
+        }
+    }
+
+    fn may_own(&self, name: &str) -> bool {
+        if self.apps.iter().any(|app| is_leftover_of(app, name)) {
+            return true;
+        }
+        let lower = strip_group(name).to_lowercase();
+        let entry = stem(&lower);
+        if self.ids.contains(entry) {
+            return true;
+        }
+        // "rune-opencode.stable" milik OpenCode: namanya ada sebagai kata utuh.
+        if entry
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| self.names.contains(word))
+        {
+            return true;
+        }
+        let starts_with_name = |text: &str| self.names.iter().any(|n| text.starts_with(n.as_str()));
+        if !entry.contains('.') || !is_reverse_dns(name) {
+            let plain = squash(entry);
+            return starts_with_name(&plain)
+                || self.segments.iter().any(|s| plain.starts_with(s.as_str()))
+                || (is_word(&plain) && self.names.iter().any(|n| n.starts_with(&plain)));
+        }
+        self.ids.iter().any(|id| same_family(entry, id))
+            || entry
+                .split('.')
+                .skip(1)
+                .any(|s| starts_with_name(&squash(s)))
+    }
+
+    /// `path` memuat, atau berada di dalam, lokasi aplikasi terpasang.
+    fn overlaps(&self, path: &Path) -> bool {
+        self.apps
+            .iter()
+            .map(|a| a.location.as_path())
+            .filter(|l| !l.as_os_str().is_empty())
+            .any(|l| contains(l, path) || contains(path, l))
+    }
+}
+
+/// Kata yang cukup panjang dan khas untuk pencocokan awalan.
+fn is_word(squashed: &str) -> bool {
+    squashed.chars().count() >= 4 && is_distinctive(squashed)
+}
+
+/// Dua id bergaya bundle yang mungkin dari produk yang sama. Vendor besar punya
+/// banyak produk terpisah, jadi hanya komponen bersamanya yang dihitung.
+fn same_family(entry: &str, id: &str) -> bool {
+    let nested = |a: &str, b: &str| {
+        a.strip_prefix(b)
+            .is_some_and(|rest| rest.starts_with('.') && b.contains('.'))
+    };
+    let (mut a, mut b) = (entry.split('.'), id.split('.'));
+    let (tld, vendor) = (a.next(), a.next());
+    if (tld, vendor) != (b.next(), b.next()) {
+        return false;
+    }
+    let Some(vendor) = vendor else {
+        return false;
+    };
+    if SHARED_VENDORS.contains(&vendor) {
+        nested(entry, id)
+            || (nested(id, entry) && entry.split('.').count() >= 3)
+            || SHARED_COMPONENTS.iter().any(|c| entry.contains(c))
+    } else if GENERIC_NAMES.contains(&vendor) {
+        // "io.github.pengguna.App": vendornya ada di bagian ketiga.
+        let owner = a.next();
+        owner.is_some() && owner == b.next()
+    } else {
+        true
+    }
+}
+
+/// Buang keterangan versi dan arsitektur di akhir nama tampilan Windows.
+fn bare_name(name: &str) -> &str {
+    let name = name.split(" (").next().unwrap_or(name).trim();
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ' '))
+}
+
+/// Id semua aplikasi, ekstensi, dan layanan di dalam bundle.
+#[cfg(target_os = "macos")]
+fn embedded_ids(bundle: &Path) -> Vec<String> {
+    walkdir::WalkDir::new(bundle.join("Contents"))
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_dir())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x == "app" || x == "appex" || x == "xpc")
+        })
+        .filter_map(|e| bundle_string(e.path(), "CFBundleIdentifier"))
+        .map(|id| id.to_lowercase())
+        .collect()
+}
+
+/// Nama aplikasi bawaan OS, yang tidak ikut `list_apps`.
+fn system_app_names() -> HashSet<String> {
+    let dirs: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            "/System/Library/CoreServices",
+        ]
+    } else {
+        &[]
+    };
+    dirs.iter()
+        .flat_map(|d| children(Path::new(d)))
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        .filter_map(|p| Some(squash(&p.file_stem()?.to_string_lossy())))
+        .collect()
+}
+
+/// Folder perintah: isi PATH ditambah lokasi umum, karena aplikasi yang dibuka
+/// dari Finder atau menu desktop hanya mendapat PATH minimal.
+fn command_dirs() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    if cfg!(unix) {
+        dirs.extend(
+            [
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+                "/usr/libexec",
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/snap/bin",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.extend(
+            [
+                ".local/bin",
+                ".cargo/bin",
+                ".bun/bin",
+                ".deno/bin",
+                "go/bin",
+            ]
+            .map(|d| home.join(d)),
+        );
+    }
+    dirs
+}
+
+/// Nama perintah yang mungkin memiliki entri: `cloudflared` dari
+/// `com.cloudflare.cloudflared`.
+fn command_name(entry: &str) -> &str {
+    if is_reverse_dns(entry) {
+        let name = stem(entry);
+        name.rsplit('.').next().unwrap_or(name)
+    } else {
+        entry
+    }
+}
+
+fn is_command(name: &str, dirs: &[PathBuf]) -> bool {
+    let extensions: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ".com"]
+    } else {
+        &[""]
+    };
+    let names = [name.to_string(), name.to_lowercase()];
+    dirs.iter().any(|dir| {
+        names.iter().any(|n| {
+            extensions
+                .iter()
+                .any(|e| dir.join(format!("{n}{e}")).is_file())
+        })
+    })
+}
+
+/// Tugas launchd yang programnya masih ada, atau tidak bisa dipastikan hilang.
+#[cfg(target_os = "macos")]
+fn is_live_launch_job(path: &Path) -> bool {
+    let in_launch_dir = path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|d| d == "LaunchAgents" || d == "LaunchDaemons");
+    if !in_launch_dir {
+        return false;
+    }
+    let program = plist::Value::from_file(path).ok().and_then(|job| {
+        let job = job.as_dictionary()?;
+        let program = job
+            .get("Program")
+            .or_else(|| job.get("ProgramArguments")?.as_array()?.first())?;
+        Some(PathBuf::from(program.as_string()?))
+    });
+    !program.is_some_and(|p| p.is_absolute() && matches!(p.try_exists(), Ok(false)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_live_launch_job(_path: &Path) -> bool {
+    false
+}
+
+/// Nama bergaya `com.vendor.App`, tanpa memandang akhiran file.
+fn is_reverse_dns(name: &str) -> bool {
+    let name = stem(strip_group(name));
+    let mut parts = name.split('.');
+    name.split('.').count() >= 3
+        && !name.contains(' ')
+        && parts.next().is_some_and(|tld| {
+            (2..=10).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+        && parts.all(|p| !p.is_empty())
+}
+
+fn stem(name: &str) -> &str {
+    [".plist", ".savedState", ".savedstate", ".binarycookies"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name)
+}
+
+/// `path` sama dengan, atau berada di dalam, `dir`.
+fn contains(dir: &Path, path: &Path) -> bool {
+    let (dir, path) = (normalize(dir), normalize(path));
+    path.strip_prefix(dir.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Isi container hanya folder `Data` milik aplikasinya, dan membacanya membuat
+/// macOS meminta izin mengakses data aplikasi lain.
+fn is_sandbox_root(root: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && root
+            .file_name()
+            .is_some_and(|n| n == "Containers" || n == "Group Containers")
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Isi folder, urut nama; kosong bila tidak ada atau tidak boleh dibaca.
+fn children(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn app(name: &str, id: Option<&str>) -> InstalledApp {
+        InstalledApp {
+            name: name.into(),
+            id: id.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    fn bar() -> InstalledApp {
+        app("Bar", Some("com.foo.Bar"))
+    }
+
+    fn root_with(entries: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for entry in entries {
+            let path = dir.path().join(entry);
+            if entry.ends_with('/') {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "x").unwrap();
+            }
+        }
+        dir
+    }
+
+    fn roots(dir: &tempfile::TempDir) -> Vec<PathBuf> {
+        vec![dir.path().to_path_buf()]
+    }
+
+    fn relative(dir: &tempfile::TempDir, paths: &[PathBuf]) -> Vec<String> {
+        let mut names: Vec<String> = paths
+            .iter()
+            .map(|p| p.strip_prefix(dir.path()).unwrap())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn leftovers(app: &InstalledApp, dir: &tempfile::TempDir) -> Vec<String> {
+        relative(dir, &find_leftovers(app, &roots(dir)))
+    }
+
+    fn orphans(apps: &[InstalledApp], dir: &tempfile::TempDir) -> Vec<String> {
+        let found = find_orphan_leftovers(apps, &roots(dir));
+        relative(dir, &found.into_iter().map(|o| o.path).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn bundle_id_exact() {
+        for name in [
+            "com.foo.Bar",
+            "com.foo.Bar.plist",
+            "com.foo.Bar.savedState",
+            "com.foo.Bar.helper",
+            "group.com.foo.Bar",
+            "AB12CD34EF.com.foo.Bar.shared",
+            "group.AB12CD34EF.com.foo.Bar",
+        ] {
+            assert!(is_leftover_of(&bar(), name), "{name}");
+        }
+        for name in ["com.foo.Barista", "com.foo", "com.foo.Baz", "x.com.foo.Bar"] {
+            assert!(!is_leftover_of(&bar(), name), "{name}");
+        }
+    }
+
+    /// `com.google.chrome.for.testing` bukan milik `com.google.Chrome`.
+    #[test]
+    fn bundle_id_is_case_sensitive() {
+        let chrome = app("Google Chrome", Some("com.google.Chrome"));
+        assert!(!is_leftover_of(&chrome, "com.google.chrome.for.testing"));
+    }
+
+    #[test]
+    fn short_ids_never_match_a_whole_vendor() {
+        let vendor = app("Suite", Some("com.foo"));
+        assert!(!is_leftover_of(&vendor, "com.foo.Bar"));
+        let single = app("Kode", Some("code"));
+        assert!(!is_leftover_of(&single, "code.backup"));
+        assert!(is_leftover_of(&single, "code"));
+        assert!(!is_leftover_of(&app("Go", Some("go")), "go"));
+    }
+
+    #[test]
+    fn name_component_exact() {
+        let notes = app("Notes", None);
+        assert!(is_leftover_of(&notes, "Notes"));
+        assert!(is_leftover_of(&notes, "notes"));
+        assert!(!is_leftover_of(&notes, "MyNotesApp"));
+        assert!(!is_leftover_of(&notes, "notes-backup"));
+    }
+
+    #[test]
+    fn name_with_spaces() {
+        let code = app("Visual Studio Code", None);
+        for name in [
+            "Visual Studio Code",
+            "visual-studio-code",
+            "VisualStudioCode",
+        ] {
+            assert!(is_leftover_of(&code, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn short_generic_and_vendor_names_never_match() {
+        for name in ["Go", "", "--", "Helper", "Update", "Google", "Microsoft"] {
+            assert!(!is_leftover_of(&app(name, None), name), "{name}");
+        }
+    }
+
+    #[test]
+    fn system_entries() {
+        for name in [
+            "com.apple.x",
+            "group.com.apple.notes",
+            "Apple",
+            "Microsoft",
+            "CrashReporter",
+            ".DS_Store",
+            ".localized",
+            "fontconfig",
+            "systemd",
+            "Packages",
+            "Temp",
+            "group.is.workflow.shortcuts",
+            "create-next-app-nodejs",
+            "502A2D58-DF59-45D3-8B35-1083929E020E",
+        ] {
+            assert!(is_system_entry(name), "{name}");
+        }
+        for name in ["com.gone.OldApp", "Slack", "com.applesauce.App"] {
+            assert!(!is_system_entry(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn find_leftovers_tempdir() {
+        let dir = root_with(&["com.foo.Bar/", "Bar/", "Other/"]);
+        assert_eq!(leftovers(&bar(), &dir), ["Bar", "com.foo.Bar"]);
+    }
+
+    #[test]
+    fn nested_leftovers_need_an_id_or_a_vendor_folder() {
+        let dir = root_with(&[
+            "Google/Chrome/",
+            "Google/DriveFS/",
+            "ByHost/com.foo.Bar.1234.plist",
+            "Foo/Bar/Bar/",
+            "Other/Bar/",
+            "Other/deep/com.foo.Bar/",
+            "com.apple.store/com.foo.Bar/",
+        ]);
+        assert_eq!(
+            leftovers(&bar(), &dir),
+            ["ByHost/com.foo.Bar.1234.plist", "Foo/Bar"]
+        );
+        let chrome = app("Google Chrome", Some("com.google.Chrome"));
+        assert_eq!(leftovers(&chrome, &dir), ["Google/Chrome"]);
+    }
+
+    #[test]
+    fn leftovers_skip_the_app_itself_and_missing_or_protected_roots() {
+        let dir = root_with(&["Bar/", "com.foo.Bar/"]);
+        let mut bar = bar();
+        bar.location = dir.path().join("Bar");
+        assert_eq!(leftovers(&bar, &dir), ["com.foo.Bar"]);
+        assert!(find_leftovers(&bar, &[dir.path().join("tidak-ada")]).is_empty());
+
+        let home = dirs::home_dir().unwrap();
+        let name = home.file_name().unwrap().to_string_lossy().into_owned();
+        let same_as_home = app(&name, None);
+        let found = find_leftovers(&same_as_home, &[home.parent().unwrap().to_path_buf()]);
+        assert!(!found.contains(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folders_are_not_followed() {
+        let target = root_with(&["com.foo.Bar/"]);
+        let dir = root_with(&["Asli/"]);
+        std::os::unix::fs::symlink(target.path(), dir.path().join("Vendor")).unwrap();
+        assert!(leftovers(&bar(), &dir).is_empty());
+        assert_eq!(orphans(&[], &dir), ["Asli"]);
+    }
+
+    #[test]
+    fn entries_of_a_more_specific_app_are_claimed() {
+        let chrome = app("Google Chrome", Some("com.google.Chrome"));
+        let canary = app("Google Chrome Canary", Some("com.google.Chrome.canary"));
+        let apps = [chrome.clone(), canary.clone()];
+        let entry = Path::new("/x/com.google.Chrome.canary.plist");
+        assert!(is_claimed_by_other(&chrome, &apps, entry));
+        assert!(!is_claimed_by_other(&canary, &apps, entry));
+        let own = Path::new("/x/com.google.Chrome.plist");
+        assert!(!is_claimed_by_other(&chrome, &apps, own));
+    }
+
+    #[test]
+    fn orphans_exclude_installed_and_system() {
+        let dir = root_with(&[
+            "com.foo.Bar/",
+            "com.apple.Safari/",
+            "Microsoft/",
+            "com.gone.OldApp/",
+            ".DS_Store",
+            "git/",
+            "com.vendor.git/",
+            "Updater/",
+        ]);
+        let found = find_orphan_leftovers(&[bar()], &roots(&dir));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, dir.path().join("com.gone.OldApp"));
+        assert_eq!(found[0].size, 0);
+        assert!(found[0].modified.is_some());
+    }
+
+    #[test]
+    fn orphans_exclude_relatives_of_installed_apps() {
+        let zoom = app("zoom.us", Some("us.zoom.xos"));
+        let code = app("Visual Studio Code", Some("com.microsoft.VSCode"));
+        let open = app("OpenCode", Some("ai.opencode.desktop"));
+        let dir = root_with(&[
+            "rune-opencode.stable/",
+            "ZoomUpdater/",
+            "us.zoom.updater.plist",
+            "COM.MICROSOFT.VSCODE.ShipIt/",
+            "com.microsoft.autoupdate2/",
+            "com.microsoft.teams2/",
+            "Slack/",
+        ]);
+        assert_eq!(
+            orphans(&[zoom, code, open], &dir),
+            ["Slack", "com.microsoft.teams2"]
+        );
+    }
+
+    #[test]
+    fn loose_files_are_orphans_only_with_a_reverse_dns_name() {
+        let dir = root_with(&["mimeapps.list", "pbs.plist", "com.gone.OldApp.plist"]);
+        assert_eq!(orphans(&[], &dir), ["com.gone.OldApp.plist"]);
+    }
+
+    #[test]
+    fn orphans_exclude_roots_and_install_folders() {
+        let dir = root_with(&["Programs/Gone/", "Vendorish/App/bin", "Gone2/"]);
+        let mut installed = app("Lain", None);
+        installed.location = dir.path().join("Vendorish/App");
+        let roots = [dir.path().to_path_buf(), dir.path().join("Programs")];
+        let found = find_orphan_leftovers(&[installed], &roots);
+        let paths: Vec<_> = found.into_iter().map(|o| o.path).collect();
+        assert_eq!(relative(&dir, &paths), ["Gone2", "Programs/Gone"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundles_are_read_with_their_embedded_helpers() {
+        let plist = |id: &str, name: &str| {
+            format!(
+                "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string>\
+                 <key>CFBundleName</key><string>{name}</string></dict></plist>"
+            )
+        };
+        let dir = root_with(&[
+            "Suite/Foo Bar.app/Contents/Library/H.app/Contents/",
+            "x.txt",
+        ]);
+        let bundle = dir.path().join("Suite/Foo Bar.app");
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            plist("com.foo.Bar", "Fubar"),
+        )
+        .unwrap();
+        fs::write(
+            bundle.join("Contents/Library/H.app/Contents/Info.plist"),
+            plist("net.other.Agent", "H"),
+        )
+        .unwrap();
+        let apps = apps_in(dir.path());
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Foo Bar");
+        assert_eq!(apps[0].id.as_deref(), Some("com.foo.Bar"));
+        assert_eq!(apps[0].location, bundle);
+
+        let data = root_with(&["Fubar/", "net.other.Agent/", "com.gone.OldApp/"]);
+        assert_eq!(orphans(&apps, &data), ["com.gone.OldApp"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_job_with_existing_program_is_not_an_orphan() {
+        let dir = root_with(&["LaunchAgents/"]);
+        let root = dir.path().join("LaunchAgents");
+        for (name, program) in [("org.a.live", "/bin/sh"), ("org.a.dead", "/tidak/ada")] {
+            let xml = format!(
+                "<plist version=\"1.0\"><dict><key>ProgramArguments</key>\
+                 <array><string>{program}</string></array></dict></plist>"
+            );
+            fs::write(root.join(format!("{name}.plist")), xml).unwrap();
+        }
+        let found = find_orphan_leftovers(&[], std::slice::from_ref(&root));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, root.join("org.a.dead.plist"));
+    }
+
+    #[test]
+    fn desktop_file_becomes_an_app() {
+        let text = "[Desktop Entry]\nType=Application\nName=Foo Bar\nName[id]=Lain\n\
+                    Exec=\"/opt/foo bar/foo\" --new %U\n[Desktop Action x]\nName=Salah\nExec=salah\n";
+        let app = parse_desktop("org.foo.Bar", text).unwrap();
+        assert_eq!(app.name, "Foo Bar");
+        assert_eq!(app.id.as_deref(), Some("org.foo.Bar"));
+        assert_eq!(app.location, Path::new("/opt/foo bar/foo"));
+        for exec in ["python3 /opt/x.py", "env A=1 foo", "/usr/bin/flatpak run x"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec={exec}\n");
+            assert_eq!(parse_desktop("x", &text).unwrap().location, Path::new(""));
+        }
+        assert!(parse_desktop("x", "[Desktop Entry]\nName=X\nHidden=true\n").is_none());
+        assert!(parse_desktop("x", "[Desktop Entry]\nName=X\nType=Link\n").is_none());
+        assert!(parse_desktop("x", "bukan desktop").is_none());
+    }
+
+    #[test]
+    fn flatpak_and_snap_lists() {
+        let apps = parse_flatpak("org.gimp.GIMP\n\ncom.slack.Slack\n");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "GIMP");
+        assert_eq!(apps[0].id.as_deref(), Some("org.gimp.GIMP"));
+        assert_eq!(
+            apps[0].uninstaller.as_deref(),
+            Some("flatpak uninstall org.gimp.GIMP")
+        );
+        let apps = parse_snap(
+            "Name    Version  Rev  Tracking  Publisher  Notes\n\
+             core22  1        2    latest    canonical  base\n\
+             code    1.9      3    latest    vscode     classic\n",
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "code");
+        assert_eq!(apps[0].uninstaller.as_deref(), Some("snap remove code"));
+    }
+
+    #[test]
+    fn app_processes_are_inside_location() {
+        let proc = |pid, exe: &str| ProcInfo {
+            pid,
+            exe: Some(exe.into()),
+            ..Default::default()
+        };
+        let procs = [
+            proc(1001, "/Applications/Foo.app/Contents/MacOS/Foo"),
+            proc(1002, "/Applications/Foo.app.bak/Foo"),
+            proc(1003, "/Applications/Other.app/Contents/MacOS/Foo"),
+            ProcInfo {
+                pid: 1004,
+                ..Default::default()
+            },
+        ];
+        let mut foo = app("Foo", None);
+        assert!(app_processes(&foo, &procs).is_empty());
+        foo.location = "/".into();
+        assert!(app_processes(&foo, &procs).is_empty());
+        foo.location = "/Applications/Foo.app".into();
+        assert_eq!(app_processes(&foo, &procs), [1001]);
+        foo.location = "/Applications/Other.app/Contents/MacOS/Foo".into();
+        assert_eq!(app_processes(&foo, &procs), [1003]);
+    }
+
+    #[test]
+    fn listing_the_real_system_does_not_panic() {
+        let apps = list_apps();
+        assert!(apps.iter().all(|a| a.size == 0));
+        assert!(leftover_roots().iter().all(|r| r.is_absolute()));
+    }
+}
