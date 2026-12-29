@@ -3,6 +3,7 @@
 use crate::safety::is_protected_process;
 #[cfg(not(windows))]
 use crate::util::{TOOL_TIMEOUT, output_of};
+use crate::verdict::{self, Verdict};
 use crate::{gpu, ports};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,9 @@ pub struct ProcInfo {
     pub autostart: bool,
     pub ports: Vec<u16>,
     pub flags: ProcFlags,
+    pub verdict: Verdict,
+    /// Induknya dan aplikasi yang menjalankannya.
+    pub launched_by: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +49,8 @@ pub struct ProcFlags {
     pub stray: bool,
     pub agent_leftover: bool,
     pub protected: bool,
+    /// RilsCleaner dijalankan dari proses ini, langsung atau tidak.
+    pub session: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +153,21 @@ const SYSTEM_APP_DIRS: &[&str] = &[
 /// yatim dari sini tetap mencurigakan, tetapi belum tentu sisa agent.
 const SYSTEM_BIN_DIRS: &[&str] = &["/bin", "/usr/bin"];
 
+/// Program di sini bagian dari sistem operasi, bukan pilihan user.
+const SYSTEM_PROGRAM_DIRS: &[&str] = &[
+    "/System",
+    "/Library/Apple",
+    "/usr/libexec",
+    "/usr/sbin",
+    "/sbin",
+    "/usr/lib/systemd",
+    "/lib/systemd",
+    "C:/Windows",
+];
+
+/// Program di `C:/Windows` yang biasa dijalankan user atau skripnya.
+const WINDOWS_TOOLS: &[&str] = &["conhost", "notepad", "python", "msiexec", "wsl", "mspaint"];
+
 const KNOWN_HOME_DIRS: &[&str] = &["Applications", ".cargo/bin", ".local/bin"];
 
 /// Tandai proses hanya dari data di `p`; tidak menyentuh sistem.
@@ -160,7 +181,7 @@ fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags 
     let stray =
         orphan && !p.has_window && !p.autostart && !p.exe.as_deref().is_some_and(is_system_or_app);
     let system_bin = p.exe.as_deref().is_some_and(is_system_bin);
-    let is_dev = names(p).any(|n| DEV_PROCESSES.contains(&n.as_str()));
+    let is_dev = is_dev(p);
     ProcFlags {
         background,
         autostart: p.autostart,
@@ -169,7 +190,29 @@ fn classify_as(p: &ProcInfo, parent_alive: bool, background: bool) -> ProcFlags 
         stray,
         agent_leftover: (stray && !system_bin) || (background && !p.ports.is_empty() && is_dev),
         protected: refusal(p.pid, &p.name, p.exe.as_deref()).is_some(),
+        session: false,
     }
+}
+
+pub(crate) fn is_dev(p: &ProcInfo) -> bool {
+    names(p).any(|n| DEV_PROCESSES.contains(&n.as_str()))
+}
+
+pub(crate) fn is_shell(p: &ProcInfo) -> bool {
+    names(p).any(|n| SHELLS.contains(&n.as_str()))
+}
+
+/// Bagian sistem operasi. Aplikasi bawaan seperti Terminal dan Safari tidak
+/// termasuk: user sendiri yang membukanya.
+fn is_system_program(exe: &Path) -> bool {
+    let name = base_name(&file_name(&exe.to_string_lossy()));
+    let exe = path_key(&exe.to_string_lossy());
+    SYSTEM_PROGRAM_DIRS.iter().any(|d| is_inside(&exe, d))
+        && !exe.contains(&path_key("/System/Applications/"))
+        && !(is_inside(&exe, "C:/Windows")
+            && [SHELLS, WINDOWS_TOOLS]
+                .iter()
+                .any(|l| l.contains(&name.as_str())))
 }
 
 /// Nama proses dan nama berkas exe-nya, dalam bentuk baku. Keduanya perlu
@@ -776,11 +819,28 @@ impl Sampler {
             .get(&Pid::from_u32(std::process::id()))
             .and_then(|p| p.user_id());
         let (ports, gpu) = (ports::listening(), gpu::per_process());
-        let procs = processes
+        let mut procs: Vec<ProcInfo> = processes
             .values()
             .filter(|p| p.thread_kind().is_none() && is_live(p))
             .map(|p| self.describe(p, own_user, &ports, &gpu))
             .collect();
+        let own = own_ancestors(|pid| {
+            let p = processes.get(&Pid::from_u32(pid))?;
+            Some((p.parent().map(Pid::as_u32), p.start_time()))
+        });
+        for p in &mut procs {
+            p.flags.session = own.contains(&p.pid);
+            p.flags.protected |= p.flags.session;
+            p.verdict = verdict::process(p);
+        }
+        let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        let launchers: Vec<String> = procs
+            .iter()
+            .map(|p| verdict::launched_by(p, &by_pid))
+            .collect();
+        for (p, launcher) in procs.iter_mut().zip(launchers) {
+            p.launched_by = launcher;
+        }
         Snapshot {
             procs,
             cpu_total: self.system.global_cpu_usage(),
@@ -841,8 +901,35 @@ fn is_live(p: &Process) -> bool {
     !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
 }
 
+/// Semua induk RilsCleaner. `lookup` memberi induk dan waktu mulai sebuah PID;
+/// "induk" yang lebih muda dari anaknya hanya memakai ulang PID-nya.
+fn own_ancestors(lookup: impl Fn(u32) -> Option<(Option<u32>, u64)>) -> HashSet<u32> {
+    let mut found = HashSet::new();
+    let mut child = lookup(std::process::id());
+    while let Some((Some(parent), started)) = child {
+        child = lookup(parent).filter(|(_, at)| *at <= started);
+        if parent <= 1 || child.is_none() || !found.insert(parent) {
+            break;
+        }
+    }
+    found
+}
+
+/// Seperti [`own_ancestors`], dibaca langsung dari sistem.
+fn is_own_ancestor(pid: u32) -> bool {
+    let read = |pid: u32| {
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new();
+        let what = ProcessRefreshKind::nothing().without_tasks();
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, what);
+        let p = system.process(pid)?;
+        Some((p.parent().map(Pid::as_u32), p.start_time()))
+    };
+    own_ancestors(read).contains(&pid)
+}
+
 /// Alasan proses ini tidak boleh dihentikan.
-fn refusal(pid: u32, name: &str, exe: Option<&Path>) -> Option<String> {
+pub(crate) fn refusal(pid: u32, name: &str, exe: Option<&Path>) -> Option<String> {
     // Di Unix, PID negatif berarti grup proses atau semua proses.
     if cfg!(unix) && i32::try_from(pid).is_err() {
         return Some("PID tidak valid".into());
@@ -850,6 +937,10 @@ fn refusal(pid: u32, name: &str, exe: Option<&Path>) -> Option<String> {
     let exe_name = exe.map(|e| file_name(&e.to_string_lossy()));
     is_protected_process(pid, name)
         .or_else(|| is_protected_process(pid, &exe_name?))
+        .or_else(|| {
+            exe.is_some_and(is_system_program)
+                .then_some("bagian dari sistem operasi")
+        })
         .map(String::from)
 }
 
@@ -912,6 +1003,9 @@ fn check_target(pid: u32, target: &Target, expected_start_time: u64) -> Option<K
 pub fn kill_process(pid: u32, expected_start_time: u64) -> KillOutcome {
     match refusal(pid, "", None) {
         Some(reason) => KillOutcome::Refused(reason),
+        None if is_own_ancestor(pid) => {
+            KillOutcome::Refused("RilsCleaner dijalankan dari proses ini".into())
+        }
         None => terminate(pid, expected_start_time),
     }
 }
@@ -1071,6 +1165,52 @@ mod tests {
         ProcInfo {
             exe: Some(exe.into()),
             ..dev_server()
+        }
+    }
+
+    #[test]
+    fn processes_that_run_this_one_are_refused() {
+        let table = HashMap::from([
+            (std::process::id(), (Some(50), 100)),
+            (50, (Some(40), 90)),
+            // Lebih muda dari anaknya: PID-nya dipakai ulang.
+            (40, (Some(30), 95)),
+        ]);
+        let found = own_ancestors(|pid| table.get(&pid).copied());
+        assert_eq!(found, HashSet::from([50]));
+        let parent = sysinfo::get_current_pid().ok().and_then(|pid| {
+            let mut system = System::new();
+            system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            system.process(pid)?.parent()
+        });
+        let parent = parent.unwrap().as_u32();
+        // Waktu mulai yang salah: seandainya lolos, tetap tidak ada sinyal.
+        assert!(matches!(kill_process(parent, 1), KillOutcome::Refused(_)));
+    }
+
+    #[test]
+    fn operating_system_programs_are_protected_but_bundled_apps_are_not() {
+        for (exe, expected) in [
+            (
+                "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                true,
+            ),
+            ("/usr/libexec/secd", true),
+            (r"C:\Windows\System32\sihost.exe", true),
+            (r"C:\Windows\System32\cmd.exe", false),
+            (
+                "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                false,
+            ),
+            (
+                "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+                false,
+            ),
+            ("/usr/bin/tail", false),
+            ("/bin/bash", false),
+        ] {
+            assert_eq!(is_system_program(Path::new(exe)), expected, "{exe}");
+            assert_eq!(classify(&with_exe(exe), true).protected, expected, "{exe}");
         }
     }
 

@@ -1,8 +1,9 @@
 //! Tab Monitor: kartu CPU/RAM/GPU, filter, dan tabel proses.
 
+use super::uninstall::{CLEAR, SELECT_SAFE};
 use super::{
-    AMBER, BORDER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, TEAL, TEXT, Toast, ToastKind, accent,
-    gradient_rect,
+    AMBER, BACKGROUND, BADGE_WIDTH, BORDER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, TEAL, TEXT,
+    Toast, ToastKind, level_summary, list, paint_badge, verdict_lines, verdict_tooltip,
 };
 use crate::procs::{KillOutcome, ProcFlags, ProcInfo, Sampler, Snapshot, kill_process};
 use crate::util::human_size;
@@ -35,6 +36,7 @@ const CARD_HEIGHT: f32 = 104.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
     All,
+    Safe,
     AgentLeftover,
     Background,
     Autostart,
@@ -43,8 +45,13 @@ enum Filter {
 }
 
 impl Filter {
-    const ALL: [(Filter, &str, &str); 6] = [
+    const ALL: [(Filter, &str, &str); 7] = [
         (Filter::All, "Semua", "Semua proses di komputer ini"),
+        (
+            Filter::Safe,
+            "Aman",
+            "Ditinggalkan induknya dan tidak terlihat dipakai, jadi aman dihentikan",
+        ),
         (
             Filter::AgentLeftover,
             "Sisa agent",
@@ -72,9 +79,11 @@ impl Filter {
         ),
     ];
 
-    fn matches(self, flags: &ProcFlags) -> bool {
+    fn matches(self, p: &ProcInfo) -> bool {
+        let flags = &p.flags;
         match self {
             Filter::All => true,
+            Filter::Safe => p.verdict.is_safe(),
             Filter::AgentLeftover => flags.agent_leftover,
             Filter::Background => flags.background,
             Filter::Autostart => flags.autostart,
@@ -86,6 +95,7 @@ impl Filter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
+    Safety,
     Name,
     Pid,
     Cpu,
@@ -98,7 +108,8 @@ enum Column {
 
 impl Column {
     /// Judul dan lebar; `Name` dan `Label` berbagi sisa ruang.
-    const ALL: [(Column, &str, f32); 8] = [
+    const ALL: [(Column, &str, f32); 9] = [
+        (Column::Safety, "Keamanan", BADGE_WIDTH - 4.0),
         (Column::Name, "Nama", 0.0),
         (Column::Pid, "PID", 50.0),
         (Column::Cpu, "CPU", 54.0),
@@ -106,11 +117,11 @@ impl Column {
         (Column::Gpu, "GPU", 40.0),
         (Column::Port, "Port", 70.0),
         (Column::Age, "Umur", 68.0),
-        (Column::Label, "Label", 0.0),
+        (Column::Label, "Label · Induk", 0.0),
     ];
 
     fn is_number(self) -> bool {
-        !matches!(self, Column::Name | Column::Label)
+        !matches!(self, Column::Safety | Column::Name | Column::Label)
     }
 
     /// Klik pertama pada kolom angka menampilkan yang terbesar dulu.
@@ -123,6 +134,7 @@ impl Column {
 
     fn compare(self, a: &ProcInfo, b: &ProcInfo) -> Ordering {
         match self {
+            Column::Safety => a.verdict.level.cmp(&b.verdict.level),
             Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             Column::Pid => a.pid.cmp(&b.pid),
             Column::Cpu => a.cpu.total_cmp(&b.cpu),
@@ -137,7 +149,8 @@ impl Column {
 
 /// Lebar kolom Label, tersempit dan terlebar.
 const LABEL_WIDTH: (f32, f32) = (114.0, 176.0);
-const ACTION_WIDTH: f32 = 116.0;
+const ACTION_WIDTH: f32 = 84.0;
+const CHECK_WIDTH: f32 = 26.0;
 const CELL_GAP: f32 = 14.0;
 
 /// Label sebuah proses, yang paling penting dulu.
@@ -190,6 +203,17 @@ enum KillMessage {
     Done(Vec<(Target, KillOutcome)>),
 }
 
+/// Tombol massal yang diklik.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bulk {
+    Filtered,
+    Selected,
+}
+
+fn can_stop(p: &ProcInfo) -> bool {
+    !p.flags.protected && !p.verdict.is_blocked()
+}
+
 struct View {
     filter: Filter,
     query: String,
@@ -202,7 +226,7 @@ impl View {
     fn rows(&self, procs: &[ProcInfo]) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
         let mut rows: Vec<usize> = (0..procs.len())
-            .filter(|i| self.filter.matches(&procs[*i].flags) && matches_query(&procs[*i], &query))
+            .filter(|i| self.filter.matches(&procs[*i]) && matches_query(&procs[*i], &query))
             .collect();
         rows.sort_by(|a, b| {
             let (a, b) = (&procs[*a], &procs[*b]);
@@ -235,7 +259,7 @@ impl View {
     fn bulk_block(&self, targets: &[&ProcInfo]) -> Option<String> {
         let narrow = matches!(
             self.filter,
-            Filter::AgentLeftover | Filter::Stray | Filter::Autostart
+            Filter::Safe | Filter::AgentLeftover | Filter::Stray | Filter::Autostart
         );
         let query = self.query.trim();
         // "80" juga cocok dengan banyak perintah, jadi PID/port harus tepat
@@ -243,7 +267,7 @@ impl View {
         let exact = !query.is_empty() && targets.iter().all(|p| is_exact(p, query));
         if !narrow && query.chars().count() < MIN_BULK_QUERY && !exact {
             Some(format!(
-                "Cari dulu: min. {MIN_BULK_QUERY} huruf, atau PID/port yang tepat"
+                "Pilih chip Aman, atau cari min. {MIN_BULK_QUERY} huruf / PID / port yang tepat"
             ))
         } else if targets.is_empty() {
             Some("Tidak ada yang bisa dihentikan".into())
@@ -291,6 +315,9 @@ fn human_age(secs: u64) -> String {
 
 fn describe(p: &ProcInfo) -> String {
     let mut line = format!("{}  ·  PID {}  ·  {}", p.name, p.pid, human_size(p.mem));
+    if !p.launched_by.is_empty() {
+        line += &format!("  ·  induk: {}", p.launched_by);
+    }
     if !p.ports.is_empty() {
         line += &format!("  ·  port {}", port_list(&p.ports));
     }
@@ -454,6 +481,8 @@ pub struct Monitor {
     order: Vec<Key>,
     pointer_on_table: bool,
     stopping: HashSet<Key>,
+    /// Yang dicentang; hanya yang sedang tampil yang pernah dihentikan.
+    selected: HashSet<Key>,
     kills_tx: Sender<KillMessage>,
     kills: Receiver<KillMessage>,
 }
@@ -490,6 +519,7 @@ impl Monitor {
             order: Vec::new(),
             pointer_on_table: false,
             stopping: HashSet::new(),
+            selected: HashSet::new(),
             kills_tx,
             kills,
         }
@@ -514,6 +544,10 @@ impl Monitor {
             self.mem.push(mem_fraction(&s));
             if let Some(gpu) = s.gpu_total {
                 self.gpu.push(gpu / 100.0);
+            }
+            if !self.selected.is_empty() {
+                let alive: HashSet<Key> = s.procs.iter().map(key).collect();
+                self.selected.retain(|k| alive.contains(k));
             }
             self.snapshot = Some(s);
         }
@@ -576,10 +610,10 @@ impl Monitor {
 
         let bulk = self.toolbar(ui, &rows);
         let single = self.table(ui, &rows);
-        let targets: Option<Vec<&ProcInfo>> = if bulk {
-            Some(self.stoppable(&rows))
-        } else {
-            single.map(|p| vec![p])
+        let targets: Option<Vec<&ProcInfo>> = match bulk {
+            Some(Bulk::Filtered) => Some(self.stoppable(&rows)),
+            Some(Bulk::Selected) => Some(self.chosen(&rows)),
+            None => single.map(|p| vec![p]),
         };
         let confirm = targets.map(|t| self.confirm(&t));
         self.snapshot = Some(snapshot);
@@ -589,8 +623,29 @@ impl Monitor {
     fn stoppable<'a>(&self, rows: &[&'a ProcInfo]) -> Vec<&'a ProcInfo> {
         rows.iter()
             .copied()
-            .filter(|p| !p.flags.protected && !self.stopping.contains(&key(p)))
+            .filter(|p| can_stop(p) && !self.stopping.contains(&key(p)))
             .collect()
+    }
+
+    /// Yang dicentang di antara baris yang tampil.
+    fn chosen<'a>(&self, rows: &[&'a ProcInfo]) -> Vec<&'a ProcInfo> {
+        let mut chosen = self.stoppable(rows);
+        chosen.retain(|p| self.selected.contains(&key(p)));
+        chosen
+    }
+
+    /// Yang dipilih "Pilih semua yang aman", atau alasan tombolnya mati: batas
+    /// dan syarat pencariannya sama dengan penghentian massal.
+    fn safe<'a>(&self, rows: &[&'a ProcInfo]) -> Result<Vec<&'a ProcInfo>, String> {
+        let mut safe = self.stoppable(rows);
+        safe.retain(|p| p.verdict.is_safe());
+        if safe.is_empty() {
+            return Err("Tidak ada yang berbadge Aman di daftar ini".into());
+        }
+        match self.view.bulk_block(&safe) {
+            Some(why) => Err(why),
+            None => Ok(safe),
+        }
     }
 
     /// Target dibekukan di sini: yang dihentikan persis yang dibaca user.
@@ -611,11 +666,18 @@ impl Monitor {
         Confirm {
             title,
             note: format!(
-                "Pekerjaan yang belum disimpan bisa hilang. RAM yang dipakai: {}.",
+                "{} proses: {}. Pekerjaan yang belum disimpan bisa hilang. RAM yang dipakai: {}.",
+                procs.len(),
+                level_summary(procs.iter().map(|p| p.verdict.level)),
                 human_size(total)
             ),
             warning: None,
-            lines: procs.iter().map(|p| describe(p)).collect(),
+            lines: verdict_lines(
+                &procs
+                    .iter()
+                    .map(|p| (&p.verdict, describe(p)))
+                    .collect::<Vec<_>>(),
+            ),
             permanent: None,
             consent: None,
             ok_label: "Hentikan Paksa".into(),
@@ -672,7 +734,7 @@ impl Monitor {
         let mut changed = false;
         ui.horizontal(|ui| {
             for (filter, name, help) in Filter::ALL {
-                let count = procs.iter().filter(|p| filter.matches(&p.flags)).count();
+                let count = procs.iter().filter(|p| filter.matches(p)).count();
                 let active = self.view.filter == filter;
                 if chip(ui, name, Some(count), active)
                     .on_hover_text(help)
@@ -691,39 +753,56 @@ impl Monitor {
         changed
     }
 
-    /// Ringkasan dan tombol massal; `true` bila tombolnya diklik.
-    fn toolbar(&self, ui: &mut egui::Ui, rows: &[&ProcInfo]) -> bool {
+    /// Ringkasan, pilihan, dan tombol massal.
+    fn toolbar(&mut self, ui: &mut egui::Ui, rows: &[&ProcInfo]) -> Option<Bulk> {
         let targets = self.stoppable(rows);
         let (stoppable, block) = (targets.len(), self.view.bulk_block(&targets));
-        let size = vec2(ui.available_width(), 32.0);
-        ui.allocate_ui_with_layout(
-            size,
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                let button = egui::Button::new(
-                    egui::RichText::new("Hentikan semua yang terfilter").color(RED),
-                )
-                .fill(RED.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0_f32, RED.gamma_multiply(0.5)));
-                let clicked = ui.add_enabled(block.is_none(), button).clicked();
-                if let Some(why) = block {
-                    ui.label(egui::RichText::new(why).size(12.5).color(AMBER));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let total = rows.iter().map(|p| p.mem).sum();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} proses  ·  {} RAM  ·  {stoppable} bisa dihentikan",
-                            rows.len(),
-                            human_size(total)
-                        ))
-                        .color(DIM),
-                    );
-                });
-                clicked
-            },
-        )
-        .inner
+        let total = rows.iter().map(|p| p.mem).sum();
+        let summary = format!(
+            "{} proses  ·  {} RAM  ·  {stoppable} bisa dihentikan",
+            rows.len(),
+            human_size(total)
+        );
+        ui.label(egui::RichText::new(summary).color(DIM));
+        let mut clicked = None;
+        ui.horizontal(|ui| {
+            let danger = |text: String| {
+                egui::Button::new(egui::RichText::new(text).color(RED))
+                    .fill(RED.gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0_f32, RED.gamma_multiply(0.5)))
+            };
+            let safe = self.safe(rows);
+            let button = ui.add_enabled(safe.is_ok(), egui::Button::new(SELECT_SAFE));
+            let button = button.on_hover_text("Hanya baris yang tampil dan berbadge Aman");
+            let button = match &safe {
+                Err(why) => button.on_disabled_hover_text(why),
+                Ok(_) => button,
+            };
+            if button.clicked() {
+                self.selected = safe.iter().flatten().map(|p| key(p)).collect();
+            }
+            if ui.button(CLEAR).clicked() {
+                self.selected.clear();
+            }
+            let chosen = self.chosen(rows).len();
+            let fits = (1..=MAX_BULK).contains(&chosen);
+            let button = danger(format!("Hentikan terpilih ({chosen})"));
+            let button = ui.add_enabled(fits, button);
+            if chosen > MAX_BULK {
+                button.on_disabled_hover_text(format!("Maksimal {MAX_BULK} sekaligus"));
+            } else if button.clicked() {
+                clicked = Some(Bulk::Selected);
+            }
+            let button = danger("Hentikan semua yang terfilter".into());
+            if ui.add_enabled(block.is_none(), button).clicked() {
+                clicked = Some(Bulk::Filtered);
+            }
+            if let Some(why) = block {
+                let why = egui::RichText::new(why).size(12.5).color(AMBER);
+                ui.add(egui::Label::new(why).truncate());
+            }
+        });
+        clicked
     }
 
     /// Mengembalikan proses yang tombol hentikannya diklik.
@@ -768,8 +847,17 @@ impl Monitor {
                 for p in &rows[range] {
                     let size = vec2(ui.available_width(), ROW_HEIGHT);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    if row(ui, rect, p, self.stopping.contains(&key(p))) {
-                        clicked = Some(*p);
+                    let key = key(p);
+                    let checked = self.selected.contains(&key);
+                    match row(ui, rect, p, self.stopping.contains(&key), checked) {
+                        Some(RowHit::Stop) => clicked = Some(*p),
+                        Some(RowHit::Toggle) if checked => {
+                            self.selected.remove(&key);
+                        }
+                        Some(RowHit::Toggle) => {
+                            self.selected.insert(key);
+                        }
+                        None => {}
                     }
                 }
             },
@@ -833,15 +921,14 @@ fn sparkline(painter: &egui::Painter, rect: Rect, history: &History) {
         .collect();
     let mut fill = egui::Mesh::default();
     for (i, pair) in points.windows(2).enumerate() {
-        let color = |p: egui::Pos2| accent((p.x - rect.left()) / rect.width());
         let base = 4 * i as u32;
         for p in pair {
-            fill.colored_vertex(*p, color(*p).gamma_multiply(0.25));
-            fill.colored_vertex(pos2(p.x, rect.bottom()), Color32::TRANSPARENT);
+            fill.colored_vertex(*p, TEAL.gamma_multiply(0.12));
+            fill.colored_vertex(pos2(p.x, rect.bottom()), TEAL.gamma_multiply(0.12));
         }
         fill.add_triangle(base, base + 1, base + 2);
         fill.add_triangle(base + 1, base + 2, base + 3);
-        painter.line_segment([pair[0], pair[1]], Stroke::new(2.0_f32, color(pair[1])));
+        painter.line_segment([pair[0], pair[1]], Stroke::new(2.0_f32, TEAL));
     }
     painter.add(egui::Shape::mesh(fill));
 }
@@ -854,7 +941,7 @@ pub(super) fn chip(
 ) -> egui::Response {
     let font = FontId::proportional(13.0);
     let (name_color, count_color) = if active {
-        (Color32::WHITE, Color32::WHITE)
+        (BACKGROUND, BACKGROUND)
     } else {
         (TEXT, DIM)
     };
@@ -869,7 +956,7 @@ pub(super) fn chip(
     });
     let painter = ui.painter();
     if active {
-        gradient_rect(painter, rect, 15.0, 0.75);
+        painter.rect_filled(rect, 15.0, TEAL);
     } else {
         let hot = response.hovered() || response.has_focus();
         painter.rect_filled(rect, 15.0, if hot { BORDER } else { RAISED });
@@ -887,7 +974,8 @@ pub(super) fn chip(
 fn cells(row: Rect) -> [Rect; Column::ALL.len()] {
     let gaps = CELL_GAP * Column::ALL.len() as f32;
     let fixed: f32 = Column::ALL.iter().map(|c| c.2).sum();
-    let inner = row.shrink2(vec2(14.0, 0.0));
+    let mut inner = row.shrink2(vec2(14.0, 0.0));
+    inner.min.x += CHECK_WIDTH;
     let spare = inner.width() - fixed - gaps - ACTION_WIDTH;
     let label = (spare - 200.0).clamp(LABEL_WIDTH.0, LABEL_WIDTH.1);
     let name = (spare - label).max(80.0);
@@ -970,10 +1058,22 @@ pub(super) fn truncated(
     job
 }
 
-/// `true` bila tombol hentikan diklik. ID widget memakai kunci proses, bukan
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowHit {
+    Stop,
+    Toggle,
+}
+
+/// ID widget memakai kunci proses, bukan
 /// nomor baris, jadi klik tidak pernah mengenai proses lain yang baru saja
 /// menempati baris itu.
-fn row(ui: &mut egui::Ui, rect: Rect, p: &ProcInfo, stopping: bool) -> bool {
+fn row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    p: &ProcInfo,
+    stopping: bool,
+    checked: bool,
+) -> Option<RowHit> {
     let id = egui::Id::new(("process", key(p)));
     if ui.rect_contains_pointer(rect) {
         ui.painter()
@@ -986,7 +1086,8 @@ fn row(ui: &mut egui::Ui, rect: Rect, p: &ProcInfo, stopping: bool) -> bool {
         TEXT
     };
     let faint = DIM.gamma_multiply(if muted { 0.65 } else { 0.9 });
-    let [name, pid, cpu, mem, gpu, port, age, label] = cells(rect);
+    let [safety, name, pid, cpu, mem, gpu, port, age, label] = cells(rect);
+    paint_badge(ui.painter(), safety, p.verdict.level);
 
     let painter = ui.painter();
     let line = |y: f32, text: &str, size: f32, color: Color32| {
@@ -1022,11 +1123,28 @@ fn row(ui: &mut egui::Ui, rect: Rect, p: &ProcInfo, stopping: bool) -> bool {
     };
     number(port, ports, if muted { main } else { TEAL });
     number(age, human_age(p.age_secs), faint);
-    paint_labels(ui, label, &p.flags);
+    paint_labels(ui, label.with_max_y(rect.top() + 24.0), &p.flags);
+    let launcher = truncated(&p.launched_by, 11.5, faint, label.width());
+    let launcher = ui.painter().layout_job(launcher);
+    let at = pos2(label.left(), rect.top() + 25.0);
+    ui.painter().galley(at, launcher, faint);
 
     let details = rect.with_max_x(label.right());
-    ui.interact(details, id.with("details"), Sense::hover())
-        .on_hover_ui(|ui| details_tooltip(ui, p));
+    let free = can_stop(p) && !stopping;
+    let sense = if free { Sense::click() } else { Sense::hover() };
+    let toggle = ui.interact(details, id.with("details"), sense);
+    toggle.widget_info(|| {
+        let label = format!("{} (PID {}), {}", p.name, p.pid, p.verdict.level.badge());
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, free, checked, label)
+    });
+    let state = if free {
+        list::Check::from(checked)
+    } else {
+        list::Check::Locked
+    };
+    let center = pos2(rect.left() + 14.0 + 8.0, rect.center().y);
+    list::checkbox(ui, center, state, toggle.has_focus());
+    let toggled = toggle.on_hover_ui(|ui| details_tooltip(ui, p)).clicked();
 
     let action = Rect::from_center_size(
         pos2(rect.right() - 14.0 - ACTION_WIDTH / 2.0, rect.center().y),
@@ -1036,14 +1154,14 @@ fn row(ui: &mut egui::Ui, rect: Rect, p: &ProcInfo, stopping: bool) -> bool {
         ui.painter().text(
             action.center(),
             Align2::CENTER_CENTER,
-            "Menghentikan…",
+            "Berhenti…",
             FontId::proportional(13.0),
             DIM,
         );
-        false
-    } else {
-        !p.flags.protected && stop_button(ui, action, id.with("stop"), &p.name)
+    } else if can_stop(p) && stop_button(ui, action, id.with("stop"), &p.name) {
+        return Some(RowHit::Stop);
     }
+    toggled.then_some(RowHit::Toggle)
 }
 
 fn paint_labels(ui: &egui::Ui, cell: Rect, flags: &ProcFlags) {
@@ -1067,8 +1185,8 @@ fn paint_labels(ui: &egui::Ui, cell: Rect, flags: &ProcFlags) {
             );
             return;
         }
-        let pill = Rect::from_min_size(pos2(x, cell.center().y - 10.0), vec2(width, 20.0));
-        painter.rect_filled(pill, 10.0, color.gamma_multiply(0.15));
+        let pill = Rect::from_min_size(pos2(x, cell.center().y - 9.0), vec2(width, 18.0));
+        painter.rect_filled(pill, 9.0, color.gamma_multiply(0.15));
         let at = pill.center() - galley.size() / 2.0;
         painter.galley(at, galley, *color);
         x += width + 5.0;
@@ -1078,6 +1196,7 @@ fn paint_labels(ui: &egui::Ui, cell: Rect, flags: &ProcFlags) {
 fn details_tooltip(ui: &mut egui::Ui, p: &ProcInfo) {
     ui.set_max_width(520.0);
     ui.strong(format!("{} (PID {})", p.name, p.pid));
+    verdict_tooltip(ui, &p.verdict, &p.launched_by);
     let mut line = |title: &str, value: String| {
         if !value.is_empty() {
             ui.label(egui::RichText::new(format!("{title}: {value}")).color(DIM));
@@ -1114,7 +1233,7 @@ fn stop_button(ui: &egui::Ui, rect: Rect, id: egui::Id, name: &str) -> bool {
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        "Hentikan Paksa",
+        "Hentikan",
         FontId::proportional(13.0),
         text,
     );
@@ -1127,6 +1246,7 @@ fn stop_button(ui: &egui::Ui, rect: Rect, id: egui::Id, name: &str) -> bool {
 mod tests {
     use super::super::{CONTENT_MARGIN, MIN_WINDOW_WIDTH, SIDEBAR_WIDTH};
     use super::*;
+    use crate::verdict::Safety;
 
     fn proc(pid: u32, name: &str, mem: u64) -> ProcInfo {
         ProcInfo {
@@ -1205,7 +1325,12 @@ mod tests {
 
     #[test]
     fn narrow_filters_allow_bulk_without_search() {
-        for filter in [Filter::AgentLeftover, Filter::Stray, Filter::Autostart] {
+        for filter in [
+            Filter::Safe,
+            Filter::AgentLeftover,
+            Filter::Stray,
+            Filter::Autostart,
+        ] {
             assert!(!blocked(filter, "", &sample()), "{filter:?}");
             assert!(!blocked(filter, "a", &sample()), "{filter:?}");
             assert!(blocked(filter, "", &[]), "{filter:?}");
@@ -1256,8 +1381,8 @@ mod tests {
                 assert!(pair[0].right() < pair[1].left(), "{width}");
             }
             let button = row.right() - 14.0 - ACTION_WIDTH;
-            assert!(cells[7].right() < button, "{width}");
-            assert!(cells[0].width() >= 130.0, "{width}");
+            assert!(cells[8].right() < button, "{width}");
+            assert!(cells[1].width() >= 130.0, "{width}");
         }
     }
 
@@ -1308,6 +1433,74 @@ mod tests {
         let rows: Vec<_> = procs.iter().collect();
         let left: Vec<_> = monitor.stoppable(&rows).iter().map(|p| p.pid).collect();
         assert_eq!(left, [10]);
+    }
+
+    #[test]
+    fn select_safe_takes_visible_safe_rows_within_the_caps() {
+        let (_tx, rx) = sync_channel(1);
+        let mut monitor = Monitor::with_snapshots(&egui::Context::default(), rx);
+        let mut procs = sample();
+        procs.push(proc(40, "node", 1));
+        procs.push(proc(50, "node", 1));
+        procs[0].verdict.level = Safety::Aman;
+        procs[1].verdict.level = Safety::HatiHati;
+        procs[2].verdict.level = Safety::Bahaya;
+        procs[3].verdict.level = Safety::Aman;
+        procs[4].verdict.level = Safety::Aman;
+        procs[4].flags.protected = true;
+        let rows: Vec<_> = procs.iter().collect();
+        let safe = |m: &Monitor, rows: &[&ProcInfo]| {
+            let safe = m.safe(rows);
+            safe.map(|s| s.iter().map(|p| p.pid).collect::<Vec<_>>())
+        };
+        // Semua proses tanpa pencarian terlalu luas untuk pilihan massal.
+        assert!(safe(&monitor, &rows).is_err());
+        monitor.view.query = "node".into();
+        assert_eq!(safe(&monitor, &rows), Ok(vec![30, 40]));
+        monitor.view.query.clear();
+        monitor.view.filter = Filter::Safe;
+        assert_eq!(pids(&monitor.view, &procs).len(), 3);
+        assert_eq!(safe(&monitor, &rows), Ok(vec![30, 40]));
+        assert_eq!(safe(&monitor, &rows[..1]), Ok(vec![30]));
+        assert!(safe(&monitor, &rows[1..3]).is_err());
+
+        monitor.selected = procs.iter().map(key).collect();
+        let chosen: Vec<_> = monitor.chosen(&rows).iter().map(|p| p.pid).collect();
+        assert_eq!(
+            chosen,
+            [30, 20, 40],
+            "Bahaya dan terlindung tidak pernah ikut"
+        );
+        assert_eq!(
+            monitor.chosen(&rows[..1]).len(),
+            1,
+            "yang tersembunyi tidak ikut"
+        );
+
+        let many: Vec<_> = (0..=MAX_BULK as u32)
+            .map(|i| {
+                let mut p = proc(100 + i, "node", 1);
+                p.verdict.level = Safety::Aman;
+                p
+            })
+            .collect();
+        let many: Vec<_> = many.iter().collect();
+        assert!(safe(&monitor, &many).is_err());
+        assert_eq!(safe(&monitor, &many[1..]).unwrap().len(), MAX_BULK);
+    }
+
+    #[test]
+    fn confirm_shows_levels_with_reasons() {
+        let (_tx, rx) = sync_channel(1);
+        let monitor = Monitor::with_snapshots(&egui::Context::default(), rx);
+        let mut p = proc(40, "node", 1);
+        p.verdict.reasons = vec!["punya jendela yang terbuka".into()];
+        p.launched_by = "zsh (6)".into();
+        let confirm = monitor.confirm(&[&p]);
+        assert!(confirm.note.contains("1 hati-hati"), "{}", confirm.note);
+        assert_eq!(confirm.lines[0], "⚠ Hati-hati (1)");
+        assert!(confirm.lines[1].contains("induk: zsh (6)"));
+        assert!(confirm.lines[2].contains("punya jendela"));
     }
 
     #[test]

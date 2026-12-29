@@ -57,6 +57,8 @@ pub struct Artifact {
     /// Waktu ubah terbaru di dalam folder.
     pub last_used: Option<SystemTime>,
     pub in_use: bool,
+    /// Proses yang terlihat memakainya; kosong bukan berarti tidak dipakai.
+    pub users: Vec<(u32, String)>,
 }
 
 /// Jenis artefak `dir`, dari namanya dan penanda di sebelah atau di dalamnya.
@@ -183,6 +185,7 @@ fn measure(path: PathBuf, kind: ArtifactKind, project: PathBuf) -> Option<Artifa
         size,
         last_used,
         in_use: false,
+        users: Vec::new(),
     })
 }
 
@@ -225,36 +228,61 @@ fn global_caches_in(home: &Path, cache: Option<&Path>) -> Vec<Artifact> {
 /// sebuah proses, dan cache global yang alatnya sedang berjalan. Tanda yang
 /// sudah ada tidak pernah dihapus.
 pub fn mark_in_use(arts: &mut [Artifact], procs: &[ProcInfo]) {
-    let running: Vec<String> = procs
-        .iter()
-        .flat_map(|p| [p.exe.as_deref(), Some(Path::new(&p.cmd)), p.cwd.as_deref()])
-        .flatten()
-        .map(normalize)
-        .collect();
+    struct Running<'a> {
+        process: &'a ProcInfo,
+        /// Program, perintah, dan folder kerja.
+        texts: Vec<String>,
+        /// Folder kerja, bila merupakan ruang kerja proyek.
+        workspace: Option<String>,
+        tools: Vec<String>,
+    }
     let workspaces = open_workspaces(procs, dirs::home_dir().as_deref());
-    let tools: HashSet<String> = procs
+    let running: Vec<Running> = procs
         .iter()
-        .flat_map(names)
-        // "pip3.12" dan "python3" adalah pip dan python.
-        .map(|n| {
-            n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
-                .to_string()
+        .map(|p| Running {
+            process: p,
+            texts: [p.exe.as_deref(), Some(Path::new(&p.cmd)), p.cwd.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(normalize)
+                .collect(),
+            workspace: p
+                .cwd
+                .as_deref()
+                .map(normalize)
+                .filter(|dir| workspaces.contains(dir)),
+            // "pip3.12" dan "python3" adalah pip dan python.
+            tools: names(p)
+                .map(|n| {
+                    n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+                        .to_string()
+                })
+                .collect(),
         })
         .collect();
-    for art in arts.iter_mut().filter(|art| !art.in_use) {
-        if art.kind == ArtifactKind::GlobalCache
-            && cache_tools(&art.path).iter().any(|t| tools.contains(*t))
-        {
-            art.in_use = true;
-            continue;
-        }
+    for art in arts {
+        let shared_by = match art.kind {
+            ArtifactKind::GlobalCache => cache_tools(&art.path),
+            _ => &[],
+        };
         // Proses bisa memakai bentuk asli path, mis. `/private/tmp` untuk `/tmp`.
-        let projects = [Some(art.project.clone()), resolve(&art.project)];
-        art.in_use = projects.iter().flatten().any(|project| {
-            let project = normalize(project);
-            running.iter().any(|text| mentions(text, &project))
-                || workspaces.iter().any(|root| inside(&project, root))
-        });
+        let projects: Vec<String> = [Some(art.project.clone()), resolve(&art.project)]
+            .iter()
+            .flatten()
+            .map(|project| normalize(project))
+            .collect();
+        let uses = |r: &&Running| {
+            r.tools.iter().any(|t| shared_by.contains(&t.as_str()))
+                || projects.iter().any(|project| {
+                    r.texts.iter().any(|text| mentions(text, project))
+                        || r.workspace.as_ref().is_some_and(|dir| inside(project, dir))
+                })
+        };
+        let users = running.iter().filter(uses);
+        art.users = users
+            .map(|r| (r.process.pid, r.process.name.clone()))
+            .collect();
+        art.in_use |= !art.users.is_empty();
     }
 }
 
@@ -278,7 +306,12 @@ pub fn mark_opened(arts: &mut [Artifact]) {
         .collect();
     let opened = crate::files::openers(&probes.concat());
     for (art, probes) in arts.iter_mut().zip(probes) {
-        art.in_use |= probes.iter().any(|path| opened.contains_key(path));
+        for user in probes.iter().filter_map(|path| opened.get(path)).flatten() {
+            if !art.users.contains(user) {
+                art.users.push(user.clone());
+            }
+        }
+        art.in_use |= !art.users.is_empty();
     }
 }
 
@@ -874,6 +907,7 @@ mod tests {
                 size: 0,
                 last_used: Some(now - idle),
                 in_use: false,
+                users: Vec::new(),
             };
             is_clearly_abandoned(&art, now)
         };

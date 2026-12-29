@@ -8,6 +8,7 @@ mod monitor;
 mod send;
 mod uninstall;
 
+use crate::verdict::{Safety, Verdict, removal_effect};
 use eframe::egui::{self, Color32, Rect, Rounding, Stroke, pos2, vec2};
 use std::time::{Duration, Instant};
 
@@ -19,38 +20,103 @@ pub(crate) const BORDER: Color32 = Color32::from_rgb(0x32, 0x37, 0x44);
 pub(crate) const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xee);
 pub(crate) const DIM: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xb3);
 pub(crate) const TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
-pub(crate) const VIOLET: Color32 = Color32::from_rgb(0x8b, 0x5c, 0xf6);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
 pub(crate) const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
 pub(crate) const AMBER: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 pub(crate) const RADIUS: f32 = 8.0;
 const SIDEBAR_WIDTH: f32 = 180.0;
 const CONTENT_MARGIN: f32 = 20.0;
-const MIN_WINDOW_WIDTH: f32 = 1080.0;
+const MIN_WINDOW_WIDTH: f32 = 1180.0;
 
-/// Warna aksen pada posisi `t` (0 = teal, 1 = ungu).
-pub(crate) fn accent(t: f32) -> Color32 {
-    TEAL.lerp_to_gamma(VIOLET, t.clamp(0.0, 1.0))
+/// Isi solid untuk pilihan yang aktif di sidebar dan daftar.
+pub(crate) const SELECTED: Color32 = Color32::from_rgb(0x1f, 0x40, 0x43);
+
+pub(crate) fn safety_color(level: Safety) -> Color32 {
+    match level {
+        Safety::Aman => GREEN,
+        Safety::HatiHati => AMBER,
+        Safety::Bahaya => RED,
+    }
 }
 
-/// Persegi membulat berisi gradasi aksen dari kiri ke kanan.
-pub(crate) fn gradient_rect(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
-    let mut outline = Vec::new();
-    egui::epaint::tessellator::path::rounded_rectangle(
-        &mut outline,
-        rect,
-        Rounding::same(radius.min(rect.height() / 2.0)),
+pub(crate) const BADGE_WIDTH: f32 = 92.0;
+
+/// Badge keamanan di dalam `cell`, rata kiri.
+pub(crate) fn paint_badge(painter: &egui::Painter, cell: Rect, level: Safety) {
+    let color = safety_color(level);
+    let font = egui::FontId::proportional(11.5);
+    let galley = painter.layout_no_wrap(level.badge().into(), font, color);
+    let size = vec2(galley.size().x + 14.0, 20.0);
+    let pill = Rect::from_min_size(pos2(cell.left(), cell.center().y - 10.0), size);
+    painter.rect(
+        pill,
+        10.0,
+        color.gamma_multiply(0.12),
+        Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
     );
-    let color = |x: f32| accent((x - rect.left()) / rect.width()).gamma_multiply(opacity);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), color(rect.center().x));
-    for p in &outline {
-        mesh.colored_vertex(*p, color(p.x));
+    painter.galley(pill.center() - galley.size() / 2.0, galley, color);
+}
+
+/// Badge, alasan, akibat, dan pemakai, untuk tooltip baris.
+pub(crate) fn verdict_tooltip(ui: &mut egui::Ui, verdict: &Verdict, used_by: &str) {
+    ui.colored_label(safety_color(verdict.level), verdict.level.badge());
+    let mut line = |title: &str, value: &str| {
+        if !value.is_empty() {
+            ui.label(format!("{title}: {value}"));
+        }
+    };
+    line("Alasan", &verdict.reason_text());
+    line("Efek", &verdict.effect);
+    line("Dipakai oleh", used_by);
+}
+
+/// Mis. "3 aman, 1 hati-hati".
+pub(crate) fn level_summary(levels: impl Iterator<Item = Safety>) -> String {
+    let (mut safe, mut careful) = (0, 0);
+    levels.for_each(|level| match level {
+        Safety::Aman => safe += 1,
+        _ => careful += 1,
+    });
+    let parts = [(safe, "aman"), (careful, "hati-hati")];
+    let parts = parts.iter().filter(|(count, _)| *count > 0);
+    let parts: Vec<String> = parts.map(|(n, name)| format!("{n} {name}")).collect();
+    parts.join(", ")
+}
+
+/// Isi dialog konfirmasi per tingkat; yang perlu hati-hati paling atas, dengan
+/// alasan tiap item.
+pub(crate) fn verdict_lines(items: &[(&Verdict, String)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for level in [Safety::Bahaya, Safety::HatiHati, Safety::Aman] {
+        let group: Vec<_> = items.iter().filter(|(v, _)| v.level == level).collect();
+        if group.is_empty() {
+            continue;
+        }
+        lines.push(format!("{} ({})", level.badge(), group.len()));
+        for (verdict, line) in group {
+            lines.push(line.clone());
+            if level != Safety::Aman && !verdict.reasons.is_empty() {
+                lines.push(format!("      Alasan: {}", verdict.reason_text()));
+            }
+            if !verdict.effect.is_empty() {
+                lines.push(format!("      Efek: {}", verdict.effect));
+            }
+        }
     }
-    let n = outline.len() as u32;
-    for i in 0..n {
-        mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+    lines
+}
+
+/// Warna baris dari [`verdict_lines`]: judul kelompok berwarna, rincian redup.
+fn line_color(line: &str) -> Color32 {
+    let levels = [Safety::Bahaya, Safety::HatiHati, Safety::Aman];
+    let title = levels
+        .into_iter()
+        .find(|level| line.starts_with(level.badge()));
+    match title {
+        Some(level) => safety_color(level),
+        None if line.starts_with(' ') => DIM,
+        None => TEXT,
     }
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Kotak dialog di tengah layar, di atas lapisan gelap yang menahan klik dan
@@ -155,7 +221,7 @@ impl OpenConfirm {
             .input(|i| i.key_pressed(egui::Key::Escape))
             .then_some(Answer::Cancel);
         let height = ctx.screen_rect().height();
-        if let Some(a) = modal(ctx, "confirm", 480.0, |ui| self.contents(ui, height)) {
+        if let Some(a) = modal(ctx, "confirm", 600.0, |ui| self.contents(ui, height)) {
             answer = Some(a);
         }
         answer
@@ -183,13 +249,14 @@ impl OpenConfirm {
                 let row = ui.text_style_height(&egui::TextStyle::Body);
                 egui::ScrollArea::vertical()
                     .max_height(
-                        (screen_height - if c.warning.is_some() { 440.0 } else { 320.0 })
-                            .clamp(80.0, 280.0),
+                        (screen_height - if c.warning.is_some() { 470.0 } else { 350.0 })
+                            .clamp(80.0, 320.0),
                     )
                     .auto_shrink([false, true])
                     .show_rows(ui, row, c.lines.len(), |ui, range| {
                         for line in &c.lines[range] {
-                            ui.add(egui::Label::new(line).truncate());
+                            let text = egui::RichText::new(line).color(line_color(line));
+                            ui.add(egui::Label::new(text).truncate());
                         }
                     });
             });
@@ -200,6 +267,8 @@ impl OpenConfirm {
                 &mut self.permanent,
                 "Hapus permanen (tidak bisa dikembalikan)",
             );
+            let color = if self.permanent { AMBER } else { DIM };
+            ui.colored_label(color, removal_effect(self.permanent));
         }
         if let Some(text) = c.consent {
             ui.add_space(6.0);
@@ -406,7 +475,22 @@ enum Tab {
     Monitor,
 }
 
+/// Ikon aplikasi untuk sidebar.
+fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = include_bytes!("../../assets/icon-256.png");
+    let icon = eframe::icon_data::from_png_bytes(icon).ok()?;
+    let size = [icon.width as usize, icon.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+    let options = egui::TextureOptions {
+        // Digambar jauh lebih kecil dari aslinya.
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    };
+    Some(ctx.load_texture("logo", image, options))
+}
+
 struct App {
+    logo: Option<egui::TextureHandle>,
     tab: Tab,
     uninstaller: uninstall::Uninstaller,
     files: files::Files,
@@ -419,6 +503,7 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         App {
+            logo: load_logo(ctx),
             tab: Tab::Monitor,
             uninstaller: uninstall::Uninstaller::new(ctx),
             files: files::Files::new(ctx),
@@ -433,8 +518,12 @@ impl App {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            let (logo, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
-            gradient_rect(ui.painter(), logo, 7.0, 1.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+            if let Some(logo) = &self.logo {
+                // Tanpa tepi kosong di sekeliling ikonnya.
+                let tile = Rect::from_min_max(pos2(0.0977, 0.0977), pos2(0.9023, 0.9023));
+                ui.painter().image(logo.id(), rect, tile, Color32::WHITE);
+            }
             ui.label(egui::RichText::new("RilsCleaner").size(17.0).strong());
         });
         ui.add_space(22.0);
@@ -484,7 +573,7 @@ fn tab_button(ui: &mut egui::Ui, icon: &str, name: &str, active: bool) -> bool {
     });
     let painter = ui.painter();
     if active {
-        gradient_rect(painter, rect, RADIUS, 0.28);
+        painter.rect_filled(rect, RADIUS, SELECTED);
         let bar = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(3.0, 18.0));
         painter.rect_filled(bar, 2.0, TEAL);
     } else if response.hovered() || response.has_focus() {
@@ -644,7 +733,7 @@ pub fn run(icon: &[u8]) -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RilsCleaner")
         .with_app_id("rilscleaner")
-        .with_inner_size([1200.0, 760.0])
+        .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([MIN_WINDOW_WIDTH, 560.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(icon) {
         viewport = viewport.with_icon(icon);
@@ -662,6 +751,16 @@ pub fn run(icon: &[u8]) -> eframe::Result<()> {
             Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     )
+}
+
+/// Titik tengah tulisan `text` yang digambar.
+#[cfg(test)]
+pub(crate) fn position_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
+    let found = shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.0),
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("{text} tidak digambar"))
 }
 
 #[cfg(test)]
@@ -713,15 +812,6 @@ mod tests {
             assert_eq!(called.get(), None);
             assert!(!dialog.permanent);
         }
-    }
-
-    /// Titik tengah tulisan `text` yang digambar.
-    fn position_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
-        let found = shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.0),
-            _ => None,
-        });
-        found.unwrap_or_else(|| panic!("{text} tidak digambar"))
     }
 
     #[test]
@@ -841,6 +931,52 @@ mod tests {
         }
         assert!(heights[1] > heights[0] + 50.0, "{heights:?}");
         assert!((heights[2] - heights[0]).abs() < 1.0, "{heights:?}");
+    }
+
+    #[test]
+    fn logo_loads_and_badges_have_glyphs() {
+        let ctx = egui::Context::default();
+        assert_eq!(load_logo(&ctx).unwrap().size(), [256, 256]);
+        let _ = ctx.run(Default::default(), |ctx| {
+            let font = egui::FontId::proportional(11.5);
+            for level in [Safety::Aman, Safety::HatiHati, Safety::Bahaya] {
+                assert!(ctx.fonts(|f| f.has_glyphs(&font, level.badge())));
+            }
+        });
+    }
+
+    #[test]
+    fn confirm_lines_are_grouped_with_reasons() {
+        let verdict = |level, reason: &str| Verdict {
+            level,
+            reasons: vec![reason.into()],
+            effect: "Akibat.".into(),
+        };
+        let safe = verdict(Safety::Aman, "cache");
+        let careful = verdict(Safety::HatiHati, "punya jendela");
+        let items = [
+            (&safe, "a".to_string()),
+            (&careful, "b".into()),
+            (&safe, "c".into()),
+        ];
+        assert_eq!(
+            verdict_lines(&items),
+            [
+                "⚠ Hati-hati (1)",
+                "b",
+                "      Alasan: punya jendela",
+                "      Efek: Akibat.",
+                "✔ Aman (2)",
+                "a",
+                "      Efek: Akibat.",
+                "c",
+                "      Efek: Akibat.",
+            ]
+        );
+        let levels = || items.iter().map(|(v, _)| v.level);
+        assert_eq!(level_summary(levels()), "2 aman, 1 hati-hati");
+        assert_eq!(level_summary(levels().take(1)), "1 aman");
+        assert_eq!(line_color("✔ Aman (2)"), GREEN);
     }
 
     #[test]

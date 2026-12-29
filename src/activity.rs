@@ -1,5 +1,6 @@
 //! Catatan aktivitas: satu baris per penghentian proses atau penghapusan.
 
+use crate::apps::InstalledApp;
 use crate::procs::KillOutcome;
 use crate::remove::RemoveReport;
 use crate::util::timestamp;
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 const MAX_BYTES: u64 = 1024 * 1024;
+const APP_REMOVED: &str = "app-removed";
 static WRITING: Mutex<()> = Mutex::new(());
 
 /// `None` bila folder home tidak diketahui.
@@ -120,6 +122,55 @@ pub(crate) fn record_uninstaller(app: &str, result: &anyhow::Result<bool>) {
     record(&[line(&time, "uninstaller", app, result, &reason)]);
 }
 
+/// Catat aplikasi yang sudah tidak ada lagi setelah dicopot; dibaca lagi oleh
+/// [`removed_apps`].
+pub(crate) fn record_app_removed(app: &InstalledApp) {
+    record(&[removed_line(&timestamp(SystemTime::now()), app)]);
+}
+
+fn removed_line(time: &str, app: &InstalledApp) -> String {
+    let id = app.id.as_deref().unwrap_or_default();
+    line(time, APP_REMOVED, &app.name, "ok", id)
+}
+
+/// Aplikasi yang tercatat sudah dicopot lewat RilsCleaner.
+pub fn removed_apps() -> Vec<InstalledApp> {
+    let Some(path) = log_path() else {
+        return Vec::new();
+    };
+    [path.with_extension("log.1"), path]
+        .iter()
+        .filter_map(|path| fs::read(path).ok())
+        .flat_map(|text| removed_in(&String::from_utf8_lossy(&text)))
+        .collect()
+}
+
+/// Selain baris khususnya, bundle `.app` yang berhasil dihapus juga dihitung.
+fn removed_in(log: &str) -> Vec<InstalledApp> {
+    log.lines()
+        .filter_map(|line| {
+            let mut columns = line.split('\t').skip(1);
+            let (action, target) = (columns.next()?, columns.next()?);
+            if columns.next()? != "ok" {
+                return None;
+            }
+            let (name, id) = match action {
+                APP_REMOVED => (target, columns.next().map(String::from)),
+                "trash" | "permanent" | "elevated" => {
+                    let bundle = target.rsplit('/').next()?.strip_suffix(".app")?;
+                    (bundle, None)
+                }
+                _ => return None,
+            };
+            Some(InstalledApp {
+                name: name.into(),
+                id,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
 /// Buka log di aplikasi bawaan; dibuat dulu bila belum ada.
 pub(crate) fn open_log() -> io::Result<()> {
     let path = log_path().ok_or_else(|| io::Error::other("folder home tidak diketahui"))?;
@@ -166,6 +217,37 @@ mod tests {
         assert_eq!(
             kill_line("T", 7, "node", &KillOutcome::Killed),
             "T\tkill\t7 node\tok\tdipaksa"
+        );
+    }
+
+    #[test]
+    fn removed_apps_are_read_back_from_the_log() {
+        let app = InstalledApp {
+            name: "Foozle\tX".into(),
+            id: Some("com.contoh.foozle".into()),
+            ..Default::default()
+        };
+        let log = [
+            removed_line("T", &app),
+            line("T", "trash", "/Applications/Bar Baz.app", "ok", ""),
+            line(
+                "T",
+                "trash",
+                "/Applications/Gagal.app",
+                "failed",
+                "izin ditolak",
+            ),
+            line("T", "trash", "/x/Qux.txt", "ok", ""),
+            line("T", "kill", "7 Quux.app", "ok", ""),
+            "rusak".into(),
+        ];
+        let found: Vec<_> = removed_in(&log.join("\n"))
+            .into_iter()
+            .map(|a| (a.name, a.id))
+            .collect();
+        assert_eq!(
+            found,
+            [(r"Foozle\tX".into(), app.id), ("Bar Baz".to_string(), None)]
         );
     }
 

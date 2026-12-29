@@ -1240,6 +1240,34 @@ pub fn helper_processes(app: &InstalledApp, apps: &[InstalledApp], procs: &[Proc
         .collect()
 }
 
+/// Proses yang tampaknya pemilik sisa yatim `path`: pembantu dengan id yang
+/// sama, atau program dengan nama yang sama yang dijalankan dari tempat lain.
+pub fn orphan_processes(
+    path: &Path,
+    apps: &[InstalledApp],
+    procs: &[ProcInfo],
+) -> Vec<(u32, String)> {
+    let name = file_name(path);
+    let owner = strip_group(stem(&name));
+    let pseudo = InstalledApp {
+        name: owner.into(),
+        id: Some(owner.into()),
+        ..Default::default()
+    };
+    let helpers: HashSet<u32> = helper_processes(&pseudo, apps, procs).into_iter().collect();
+    let key = squash(owner);
+    let same_name = |p: &ProcInfo| {
+        let parts = p.exe.iter().flat_map(|exe| exe.components());
+        let mut bundles = parts.filter_map(|c| c.as_os_str().to_str()?.strip_suffix(".app"));
+        squash(&p.name) == key || bundles.any(|name| squash(name) == key)
+    };
+    procs
+        .iter()
+        .filter(|p| helpers.contains(&p.pid) || same_name(p))
+        .map(|p| (p.pid, p.name.clone()))
+        .collect()
+}
+
 /// Entri milik sistem operasi, folder vendor bersama, atau pustaka bersama.
 pub fn is_system_entry(name: &str) -> bool {
     let lower = strip_group(name).to_lowercase();
@@ -2468,6 +2496,28 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "code");
         assert_eq!(apps[0].uninstaller.as_deref(), Some("snap remove code"));
+    }
+
+    #[test]
+    fn orphan_processes_match_by_id_or_name() {
+        let proc = |pid, name: &str, exe: &str| ProcInfo {
+            pid,
+            name: name.into(),
+            exe: Some(exe.into()),
+            ..Default::default()
+        };
+        let procs = [
+            proc(1, "com.contoh.foozle.Helper", "/x/Helper"),
+            proc(2, "Foozle", "/Volumes/F/Foozle.app/Contents/MacOS/Foozle"),
+            proc(3, "node", "/x/node"),
+        ];
+        let pids = |path: &str| -> Vec<u32> {
+            let found = orphan_processes(Path::new(path), &[], &procs);
+            found.into_iter().map(|(pid, _)| pid).collect()
+        };
+        assert_eq!(pids("/L/Preferences/com.contoh.foozle.plist"), [1]);
+        assert_eq!(pids("/L/Application Support/Foozle"), [2]);
+        assert!(pids("/L/Caches/com.contoh.lain").is_empty());
     }
 
     #[test]

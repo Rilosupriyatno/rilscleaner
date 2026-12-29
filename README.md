@@ -16,6 +16,20 @@ runner), folder sementara, hasil build, dan file besar.
 
 ## Fitur
 
+### Badge keamanan
+
+Tiap proses dan file diberi badge, dengan alasan, akibat, dan pemakainya di tooltip dan di dialog
+konfirmasi:
+
+| Badge | Artinya |
+|---|---|
+| ✔ Aman | Bisa dibuat ulang, salinan kembar, atau ditinggalkan, dan tidak terlihat dipakai |
+| ⚠ Hati-hati | Mungkin data Anda, masih dipakai, atau tidak dikenali RilsCleaner |
+| ✖ Bahaya | Bagian sistem atau sesi yang menjalankan RilsCleaner; tidak bisa dipilih |
+
+**Pilih semua yang aman** hanya mencentang baris yang terlihat dan berbadge Aman. Badge ini
+penilaian otomatis: "tidak terdeteksi" bukan berarti pasti tidak dipakai.
+
 ### Uninstaller
 
 - Daftar aplikasi terpasang beserta sisa-sisanya (cache, preferensi, log, data pendukung,
@@ -23,7 +37,8 @@ runner), folder sementara, hasil build, dan file besar.
 - **Hapus Paksa**: hentikan prosesnya (termasuk pembantu dan ekstensinya), hapus aplikasinya,
   lalu sisanya.
 - **Sisa Yatim**: sisa aplikasi yang sudah tidak terpasang. Ini hasil tebakan, jadi tidak
-  tercentang secara bawaan; periksa dulu sebelum menghapus.
+  tercentang secara bawaan; periksa dulu sebelum menghapus. Berbadge Aman hanya bila pencopotan
+  aplikasinya tercatat di log RilsCleaner.
 
 ### File Besar
 
@@ -41,8 +56,8 @@ perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.
 ### Monitor
 
 - Proses beserta RAM, CPU, GPU, port yang didengarkan, induk, dan perintahnya.
-- Filter **Sisa agent**, **Yatim**, **Auto-start**, **Latar belakang**, dan **Tidak dikenal**.
-- **Hentikan Paksa** per proses atau sekaligus (maksimal 50). Proses diminta berhenti dulu, baru
+- Filter **Aman**, **Sisa agent**, **Yatim**, **Auto-start**, **Latar belakang**, dan **Tidak dikenal**.
+- **Hentikan** paksa per proses, yang dicentang, atau semua yang terfilter (maksimal 50). Proses diminta berhenti dulu, baru
   dimatikan paksa.
 
 ## Tangkapan layar

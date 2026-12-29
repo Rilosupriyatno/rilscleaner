@@ -2,7 +2,7 @@
 //! konfirmasi → periksa ulang, hentikan proses, dan hapus di thread latar.
 
 use super::monitor::{RepaintOnDrop, Target, key, kill_all, result_toasts};
-use super::{Confirm, Details, Toast, ToastKind};
+use super::{Confirm, Details, Toast, ToastKind, level_summary, verdict_lines};
 use crate::activity;
 use crate::privacy::{MACOS_PROTECTED, delete_warning, full_disk_access};
 use crate::procs::{KillOutcome, ProcInfo, Sampler, kill_process};
@@ -10,7 +10,8 @@ use crate::remove::{
     PERMISSION_DENIED, RemoveMode, RemoveReport, elevated_reason, path_size, remove_paths,
     remove_paths_elevated,
 };
-use crate::util::human_size;
+use crate::util::{TRASH, human_size};
+use crate::verdict::Verdict;
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,11 +22,6 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ADMIN_CONSENT: &str = "Hapus permanen sebagai admin";
-pub(super) const TRASH: &str = if cfg!(windows) {
-    "Recycle Bin"
-} else {
-    "Trash"
-};
 
 /// Pengirim hasil dari thread latar; UI dibangunkan pada tiap kiriman dan saat
 /// thread berakhir.
@@ -499,12 +495,20 @@ fn remove_elevated(paths: &[PathBuf]) -> RemoveReport {
     report
 }
 
+/// Satu path yang akan dihapus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Doomed {
+    pub path: PathBuf,
+    pub size: u64,
+    pub verdict: Verdict,
+}
+
 /// Yang akan dihapus dan proses yang akan dihentikan, untuk [`ask_delete`].
 pub(super) struct Deletion {
     pub title: String,
     /// Peringatan khusus, setelah ringkasan jumlah dan ukuran.
     pub note: String,
-    pub batches: Vec<Vec<(PathBuf, u64)>>,
+    pub batches: Vec<Vec<Doomed>>,
     pub kills: Vec<Kill>,
     /// Pemakai yang tidak akan dihentikan.
     pub untouched: Vec<String>,
@@ -513,9 +517,14 @@ pub(super) struct Deletion {
 }
 
 pub(super) fn ask_delete(d: Deletion) -> Ask {
-    let items: Vec<&(PathBuf, u64)> = d.batches.iter().flatten().collect();
-    let total = items.iter().map(|(_, size)| size).sum();
-    let mut note = format!("{} item, total {}.", items.len(), human_size(total));
+    let items: Vec<&Doomed> = d.batches.iter().flatten().collect();
+    let total = items.iter().map(|item| item.size).sum();
+    let mut note = format!(
+        "{} item, total {}: {}.",
+        items.len(),
+        human_size(total),
+        level_summary(items.iter().map(|item| item.verdict.level))
+    );
     if !d.kills.is_empty() {
         note += &format!(
             " {} proses akan dihentikan; pekerjaan yang belum disimpan bisa hilang.",
@@ -526,7 +535,7 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
         note += "\n";
         note += &d.note;
     }
-    let paths = items.iter().map(|(path, _)| path.as_path());
+    let paths = items.iter().map(|item| item.path.as_path());
     let warning = delete_warning(paths, full_disk_access());
     let mut lines: Vec<String> = d
         .kills
@@ -534,12 +543,22 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
         .map(|k| format!("Hentikan: {} (PID {})", k.target.name, k.target.key.0))
         .collect();
     lines.extend(d.untouched);
-    lines.extend(items.iter().map(|(path, size)| {
-        // Nama di depan: ujung baris yang panjang terpotong.
-        let name = path.file_name().unwrap_or(path.as_os_str());
-        let (name, size) = (name.to_string_lossy(), human_size(*size));
-        format!("{name}  ·  {size}  ·  {}", path.display())
-    }));
+    let described: Vec<(&Verdict, String)> = items
+        .iter()
+        .map(
+            |Doomed {
+                 path,
+                 size,
+                 verdict,
+             }| {
+                // Nama di depan: ujung baris yang panjang terpotong.
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                let (name, size) = (name.to_string_lossy(), human_size(*size));
+                (verdict, format!("{name}  ·  {size}  ·  {}", path.display()))
+            },
+        )
+        .collect();
+    lines.extend(verdict_lines(&described));
     let ok_label = if d.kills.is_empty() {
         "Hapus"
     } else {
@@ -549,7 +568,7 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
         batches: d
             .batches
             .into_iter()
-            .map(|batch| batch.into_iter().map(|(path, _)| path).collect())
+            .map(|batch| batch.into_iter().map(|item| item.path).collect())
             .collect(),
         kills: d.kills,
         guard: d.guard,
@@ -917,7 +936,11 @@ mod tests {
             Step::Ask(ask_delete(Deletion {
                 title: "Hapus?".into(),
                 note: String::new(),
-                batches: vec![vec![(path, 1)]],
+                batches: vec![vec![Doomed {
+                    path,
+                    size: 1,
+                    verdict: Verdict::default(),
+                }]],
                 kills: Vec::new(),
                 untouched: Vec::new(),
                 permanent: true,

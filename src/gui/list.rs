@@ -1,7 +1,10 @@
 //! Tabel path bercentang yang dipakai tab Uninstaller dan File Besar.
 
 use super::monitor::truncated;
-use super::{BORDER, DIM, PANEL, RADIUS, RAISED, TEAL, TEXT};
+use super::{
+    BADGE_WIDTH, BORDER, DIM, PANEL, RADIUS, RAISED, TEAL, TEXT, paint_badge, verdict_tooltip,
+};
+use crate::verdict::Verdict;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use std::path::Path;
 
@@ -42,6 +45,9 @@ pub(super) struct Row<'a> {
     pub tags: Vec<Tag>,
     /// Isi kolom kanan, sebanyak kolom tabelnya.
     pub cells: Vec<Tag>,
+    pub verdict: &'a Verdict,
+    /// Isi "Dipakai oleh" di tooltip.
+    pub used_by: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +142,7 @@ pub(super) fn path_row(ui: &egui::Ui, rect: Rect, row: &Row, columns: &Columns) 
     let toggle = ui.interact(toggle_area, id, sense);
     toggle.widget_info(|| {
         let checked = row.check == Check::On;
-        let label = row.path.display().to_string();
+        let label = format!("{}, {}", row.path.display(), row.verdict.level.badge());
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, !locked, checked, label)
     });
     let left = rect.left() + MARGIN + row.indent;
@@ -145,6 +151,8 @@ pub(super) fn path_row(ui: &egui::Ui, rect: Rect, row: &Row, columns: &Columns) 
 
     let painter = ui.painter();
     let left = left + CHECK + 10.0;
+    paint_badge(painter, rect.with_min_x(left), row.verdict.level);
+    let left = left + BADGE_WIDTH;
     let right = cells.first().map_or(toggle_area.right(), |c| c.left()) - GAP;
     let tags: Vec<_> = row
         .tags
@@ -201,6 +209,7 @@ pub(super) fn path_row(ui: &egui::Ui, rect: Rect, row: &Row, columns: &Columns) 
         .on_hover_ui(|ui| {
             ui.set_max_width(520.0);
             ui.label(row.path.display().to_string());
+            verdict_tooltip(ui, row.verdict, &row.used_by);
             for (text, color) in row.tags.iter().chain(&row.cells) {
                 if text.chars().count() > 16 {
                     ui.colored_label(*color, text);
@@ -215,7 +224,7 @@ pub(super) fn path_row(ui: &egui::Ui, rect: Rect, row: &Row, columns: &Columns) 
     }
 }
 
-fn checkbox(ui: &egui::Ui, center: egui::Pos2, check: Check, focused: bool) {
+pub(super) fn checkbox(ui: &egui::Ui, center: egui::Pos2, check: Check, focused: bool) {
     let painter = ui.painter();
     let rect = Rect::from_center_size(center, vec2(CHECK, CHECK));
     match check {

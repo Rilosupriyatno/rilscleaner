@@ -13,3 +13,4 @@ pub mod remove;
 pub mod safety;
 pub mod tailscale;
 pub mod util;
+pub mod verdict;

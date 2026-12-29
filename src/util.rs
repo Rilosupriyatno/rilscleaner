@@ -7,6 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Batas tunggu alat bawaan sistem yang normalnya selesai seketika.
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Nama tempat sampah di OS ini.
+pub(crate) const TRASH: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "Trash"
+};
+
 /// Ukuran berbasis 1024 dengan satu desimal: `"512 B"`, `"1.5 GB"`.
 pub fn human_size(bytes: u64) -> String {
     if bytes < 1024 {

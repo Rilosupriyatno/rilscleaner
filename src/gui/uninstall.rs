@@ -2,33 +2,31 @@
 //! terhapus.
 
 use super::flow::{
-    Ask, Busy, Deletion, Event, Flow, Kill, Step, TRASH, Task, ask_delete, processes,
+    Ask, Busy, Deletion, Doomed, Event, Flow, Kill, Step, Task, ask_delete, processes,
 };
 use super::list::{self, Check, Hit, Row};
 use super::monitor::{Target, key, truncated};
-use super::{
-    AMBER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, TEXT, Toast, ToastKind, gradient_rect,
-};
+use super::{AMBER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, SELECTED, TEXT, Toast, ToastKind};
 use crate::apps::{
     InstalledApp, OrphanLeftover, app_processes, find_leftovers, find_orphan_leftovers,
-    helper_processes, is_claimed_by_other, leftover_roots, list_apps, removable_paths,
-    run_uninstaller,
+    helper_processes, is_claimed_by_other, is_leftover_of, leftover_roots, list_apps,
+    orphan_processes, removable_paths, run_uninstaller,
 };
 use crate::procs::ProcInfo;
 use crate::remove::{path_size, size_and_newest_change};
-use crate::util::{human_date, human_size, reveal};
+use crate::safety::is_protected_path;
+use crate::util::{TRASH, human_date, human_size, reveal};
+use crate::verdict::{self, OrphanFacts, Verdict, users_text};
 use eframe::egui::{self, FontId, Rect, Sense, Stroke, pos2, vec2};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 const LIST_WIDTH: f32 = 300.0;
 const APP_HEIGHT: f32 = 34.0;
-/// Yatim yang diubah lebih baru dari ini kemungkinan masih dipakai.
-const RECENT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const RECENT_BADGE: &str = "diubah < 30 hari — kemungkinan masih dipakai";
-
+pub(super) const SELECT_SAFE: &str = "Pilih semua yang aman";
+pub(super) const CLEAR: &str = "Batalkan pilihan";
 enum ListMessage {
     Apps(Vec<InstalledApp>),
     Size(usize, u64),
@@ -40,7 +38,16 @@ struct Leftover {
     size: Option<u64>,
     /// Lebih mungkin milik aplikasi lain, jadi tidak bisa dipilih.
     claimed: bool,
+    /// Alasan dari pengaman inti.
+    protected: Option<&'static str>,
     checked: bool,
+}
+
+impl Leftover {
+    /// `running`: proses aplikasinya masih berjalan.
+    fn verdict(&self, running: bool) -> Verdict {
+        verdict::leftover(&self.path, self.claimed, running, self.protected)
+    }
 }
 
 enum DetailMessage {
@@ -60,12 +67,55 @@ struct Detail {
 
 struct Orphan {
     leftover: OrphanLeftover,
+    /// Pencopotan aplikasinya tercatat di log.
+    confirmed: bool,
+    users: Vec<(u32, String)>,
+    protected: Option<&'static str>,
     sized: bool,
     checked: bool,
+    verdict: Verdict,
+}
+
+impl Orphan {
+    fn new(leftover: OrphanLeftover, confirmed: bool, users: Vec<(u32, String)>) -> Self {
+        let mut orphan = Orphan {
+            protected: is_protected_path(&leftover.path),
+            leftover,
+            confirmed,
+            users,
+            sized: false,
+            checked: false,
+            verdict: Verdict::default(),
+        };
+        orphan.judge();
+        orphan
+    }
+
+    fn judge(&mut self) {
+        let facts = OrphanFacts {
+            path: &self.leftover.path,
+            confirmed: self.confirmed,
+            // Isi folder bisa lebih baru daripada foldernya.
+            modified: self.leftover.modified.filter(|_| self.sized),
+            users: &self.users,
+            protected: self.protected,
+        };
+        self.verdict = verdict::orphan(&facts, SystemTime::now());
+    }
+
+    fn used_by(&self) -> String {
+        if !self.users.is_empty() {
+            users_text(Some(&self.users))
+        } else if self.confirmed {
+            "aplikasi sudah terhapus".into()
+        } else {
+            "aplikasinya tidak ditemukan lagi (perkiraan)".into()
+        }
+    }
 }
 
 enum OrphanMessage {
-    Found(Vec<OrphanLeftover>),
+    Found(Vec<Orphan>),
     Size(usize, u64, Option<SystemTime>),
 }
 
@@ -115,13 +165,6 @@ fn own_processes<'a>(
     }
     let pids: HashSet<u32> = app_processes(app, procs).into_iter().collect();
     procs.iter().filter(|p| pids.contains(&p.pid)).collect()
-}
-
-/// Waktu yang tidak diketahui atau di masa depan dianggap baru.
-fn is_recent(modified: Option<SystemTime>, now: SystemTime) -> bool {
-    modified
-        .and_then(|time| now.duration_since(time).ok())
-        .is_none_or(|age| age < RECENT)
 }
 
 /// Yang pasti tidak dihapus dan sebabnya, untuk ditampilkan ke user.
@@ -200,6 +243,7 @@ fn ask_remaining(
     paths.retain(|p| p.symlink_metadata().is_ok());
     let claimed = location_claimed(app, apps);
     let place = location_note(app, claimed);
+    let is_location = |path: &PathBuf| *path == app.location;
     if paths.is_empty() {
         let place = place.unwrap_or_default();
         let text = format!("Tidak ada sisa {} yang perlu dihapus. {place}", app.name);
@@ -207,6 +251,19 @@ fn ask_remaining(
     }
     let procs = processes();
     let (kills, untouched) = stop_targets(app, apps, claimed, &procs, &paths);
+    let running = !kills.is_empty() || !untouched.is_empty();
+    let judge = |path: &PathBuf| {
+        if is_location(path) {
+            verdict::installed_app(running)
+        } else {
+            verdict::leftover(path, false, running, is_protected_path(path))
+        }
+    };
+    let doomed = paths.into_iter().map(|path| {
+        let verdict = judge(&path);
+        doom((path, verdict))
+    });
+    let doomed = doomed.collect();
     let notes = [Some(note.to_string()), place];
     let notes: Vec<String> = notes
         .into_iter()
@@ -217,7 +274,7 @@ fn ask_remaining(
     Step::Ask(ask_delete(Deletion {
         title: format!("Hapus paksa {}?", app.name),
         note: notes.join("\n"),
-        batches: vec![with_sizes(paths)],
+        batches: vec![doomed],
         kills,
         untouched,
         permanent: false,
@@ -226,6 +283,22 @@ fn ask_remaining(
             claimed_paths(&own, &list_apps(), paths)
         }),
     }))
+}
+
+/// Proses di dalam lokasi `app`, lalu pembantu dan ekstensinya di luar itu.
+fn running_processes<'a>(
+    app: &InstalledApp,
+    apps: &[InstalledApp],
+    claimed: bool,
+    procs: &'a [ProcInfo],
+) -> (Vec<&'a ProcInfo>, Vec<&'a ProcInfo>) {
+    let own = own_processes(app, claimed, procs);
+    let mut helpers: HashSet<u32> = helper_processes(app, apps, procs).into_iter().collect();
+    own.iter().for_each(|p| {
+        helpers.remove(&p.pid);
+    });
+    let helpers = procs.iter().filter(|p| helpers.contains(&p.pid));
+    (own, helpers.collect())
 }
 
 /// Proses `app` yang dihentikan sebelum `paths` dihapus, dan keterangan untuk
@@ -245,14 +318,9 @@ fn stop_targets(
         .cloned()
         .collect();
     let (mut kills, mut untouched) = (Vec::new(), Vec::new());
-    let own = own_processes(app, claimed, procs);
-    let mut helpers: HashSet<u32> = helper_processes(app, apps, procs).into_iter().collect();
-    own.iter().for_each(|p| {
-        helpers.remove(&p.pid);
-    });
-    let helpers = procs.iter().filter(|p| helpers.contains(&p.pid));
+    let (own, helpers) = running_processes(app, apps, claimed, procs);
     let with_location = own.into_iter().map(|p| (p, &location[..]));
-    for (p, paths) in with_location.chain(helpers.map(|p| (p, paths))) {
+    for (p, paths) in with_location.chain(helpers.into_iter().map(|p| (p, paths))) {
         if p.flags.protected {
             untouched.push(format!(
                 "Tetap berjalan (dilindungi): {} (PID {})",
@@ -290,24 +358,29 @@ fn claimed_paths(
         .collect()
 }
 
-fn with_sizes(paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
-    paths
-        .into_iter()
-        .map(|path| {
-            let size = path_size(&path);
-            (path, size)
-        })
-        .collect()
+/// Dengan ukuran terbaru. Lambat, jadi hanya di thread latar.
+fn doom((path, verdict): (PathBuf, Verdict)) -> Doomed {
+    Doomed {
+        size: path_size(&path),
+        path,
+        verdict,
+    }
 }
 
-fn ask_orphans(paths: Vec<PathBuf>) -> Step {
+fn ask_orphans(chosen: Vec<(PathBuf, Verdict)>) -> Step {
+    let unsure = chosen.iter().any(|(_, verdict)| !verdict.is_safe());
+    let note = if unsure {
+        format!(
+            "Sebagian hanya perkiraan dan mungkin masih dipakai program lain. Biarkan lewat \
+             {TRASH} supaya bisa dikembalikan."
+        )
+    } else {
+        String::new()
+    };
     Step::Ask(ask_delete(Deletion {
-        title: format!("Hapus {} sisa yang mungkin yatim?", paths.len()),
-        note: format!(
-            "Ini perkiraan: sebagian mungkin masih dipakai program lain. Biarkan lewat {TRASH} \
-             supaya bisa dikembalikan."
-        ),
-        batches: vec![with_sizes(paths)],
+        title: format!("Hapus {} sisa yatim?", chosen.len()),
+        note,
+        batches: vec![chosen.into_iter().map(doom).collect()],
         kills: Vec::new(),
         untouched: Vec::new(),
         permanent: false,
@@ -379,6 +452,7 @@ impl Uninstaller {
                         path: path.clone(),
                         size: None,
                         claimed,
+                        protected: is_protected_path(path),
                         checked: !claimed,
                     }
                 })
@@ -410,7 +484,15 @@ impl Uninstaller {
         };
         let task = Task::spawn(&self.ctx, move |feed| {
             let found = find_orphan_leftovers(&apps, &leftover_roots());
-            if !feed.send(OrphanMessage::Found(found.clone())) {
+            let (removed, procs) = (crate::activity::removed_apps(), processes());
+            let rows = found.iter().map(|orphan| {
+                let name = orphan.path.file_name().unwrap_or_default();
+                let name = name.to_string_lossy();
+                let confirmed = removed.iter().any(|app| is_leftover_of(app, &name));
+                let users = orphan_processes(&orphan.path, &apps, &procs);
+                Orphan::new(orphan.clone(), confirmed, users)
+            });
+            if !feed.send(OrphanMessage::Found(rows.collect())) {
                 return;
             }
             for (i, orphan) in found.iter().enumerate() {
@@ -468,8 +550,15 @@ impl Uninstaller {
             }
             Panel::App(detail) => {
                 let app = detail.app;
-                if app.location.symlink_metadata().is_ok() {
-                    self.open_app(app);
+                match app.location.symlink_metadata() {
+                    Ok(_) => self.open_app(app),
+                    // Bukti untuk Sisa Yatim bahwa aplikasinya memang dicopot.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !app.location_derived && !app.location.as_os_str().is_empty() {
+                            crate::activity::record_app_removed(&app);
+                        }
+                    }
+                    Err(_) => {}
                 }
                 self.load();
             }
@@ -515,9 +604,9 @@ impl Uninstaller {
             |ui| match &mut self.panel {
                 Panel::Empty => list::placeholder(ui, "Pilih aplikasi di sebelah kiri."),
                 Panel::App(detail) => {
-                    let selected = self.apps.as_ref().filter(|_| detail.show(ui, procs));
-                    if let Some(apps) = selected {
-                        let (app, apps) = (detail.app.clone(), apps.clone());
+                    let apps = self.apps.clone().unwrap_or_default();
+                    if detail.show(ui, procs, &apps) && !apps.is_empty() {
+                        let app = detail.app.clone();
                         let leftovers = detail.checked();
                         self.flow.start(Busy::new("Menyiapkan…"), move |_| {
                             begin(app, apps, leftovers)
@@ -606,7 +695,7 @@ fn entry(ui: &egui::Ui, rect: Rect, response: &egui::Response, active: bool, nam
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, name)
     });
     if active {
-        gradient_rect(ui.painter(), rect, RADIUS, 0.28);
+        ui.painter().rect_filled(rect, RADIUS, SELECTED);
     } else {
         let hot = response.hovered() || response.has_focus();
         let fill = if hot { RAISED } else { PANEL };
@@ -640,6 +729,16 @@ pub(super) fn danger_button(ui: &mut egui::Ui, enabled: bool, text: String) -> b
     ui.add_enabled(enabled, button).clicked()
 }
 
+/// `true` untuk "Pilih semua yang aman", `false` untuk "Batalkan pilihan".
+pub(super) fn select_buttons(ui: &mut egui::Ui) -> Option<bool> {
+    let help = "Hanya baris yang terlihat dan berbadge Aman";
+    if ui.button(SELECT_SAFE).on_hover_text(help).clicked() {
+        Some(true)
+    } else {
+        ui.button(CLEAR).clicked().then_some(false)
+    }
+}
+
 fn size_cell(size: Option<u64>) -> list::Tag {
     match size {
         Some(size) => (human_size(size), TEXT),
@@ -670,13 +769,13 @@ impl Detail {
     fn checked(&self) -> Vec<PathBuf> {
         let leftovers = self.leftovers.iter().flatten();
         leftovers
-            .filter(|l| l.checked && !l.claimed)
+            .filter(|l| l.checked && !l.claimed && l.protected.is_none())
             .map(|l| l.path.clone())
             .collect()
     }
 
     /// `true` bila "Hapus Paksa" diklik.
-    fn show(&mut self, ui: &mut egui::Ui, procs: &[ProcInfo]) -> bool {
+    fn show(&mut self, ui: &mut egui::Ui, procs: &[ProcInfo], apps: &[InstalledApp]) -> bool {
         let app = &self.app;
         ui.label(egui::RichText::new(&app.name).size(18.0).strong());
         let dim = |ui: &mut egui::Ui, text: String| {
@@ -688,14 +787,26 @@ impl Detail {
         if let Some(note) = location_note(app, self.location_claimed) {
             ui.add(egui::Label::new(egui::RichText::new(note).color(AMBER)).wrap());
         }
-        let running = own_processes(app, self.location_claimed, procs);
+        let (mut running, helpers) = running_processes(app, apps, self.location_claimed, procs);
+        running.extend(helpers);
         dim(ui, process_summary(&running));
+        let running = !running.is_empty();
+        let used_by = if running {
+            format!("{} (sedang berjalan)", app.name)
+        } else {
+            app.name.clone()
+        };
         ui.add_space(4.0);
 
         let mut clicked = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = self.leftovers.is_some();
             clicked = danger_button(ui, ready, "Hapus Paksa".into());
+            if let Some(select) = select_buttons(ui) {
+                for leftover in self.leftovers.iter_mut().flatten() {
+                    leftover.checked = select && leftover.verdict(running).is_safe();
+                }
+            }
             let rows = self.leftovers.as_deref().unwrap_or_default();
             let chosen = rows.iter().filter(|l| l.checked);
             let total = chosen.clone().filter_map(|l| l.size).sum();
@@ -724,9 +835,10 @@ impl Detail {
         let columns = [("Ukuran", 80.0)];
         list::table(ui, "Sisa aplikasi", &columns, rows.len(), |ui, i, rect| {
             let leftover = &mut rows[i];
+            let verdict = leftover.verdict(running);
             let row = Row {
                 path: &leftover.path,
-                check: if leftover.claimed {
+                check: if leftover.claimed || verdict.is_blocked() {
                     Check::Locked
                 } else {
                     leftover.checked.into()
@@ -738,6 +850,12 @@ impl Detail {
                     Vec::new()
                 },
                 cells: vec![size_cell(leftover.size)],
+                verdict: &verdict,
+                used_by: if leftover.claimed {
+                    "mungkin aplikasi lain".into()
+                } else {
+                    used_by.clone()
+                },
             };
             match list::path_row(ui, rect, &row, &columns) {
                 Some(Hit::Toggle) => leftover.checked = !leftover.checked,
@@ -772,18 +890,14 @@ impl Orphans {
         for message in self.task.poll() {
             match message {
                 OrphanMessage::Found(found) => {
-                    let row = |leftover| Orphan {
-                        leftover,
-                        sized: false,
-                        checked: false,
-                    };
-                    self.rows = Some(found.into_iter().map(row).collect());
+                    self.rows = Some(found);
                 }
                 OrphanMessage::Size(i, size, modified) => {
                     if let Some(rows) = &mut self.rows {
                         rows[i].leftover.size = size;
                         rows[i].leftover.modified = modified;
                         rows[i].sized = true;
+                        rows[i].judge();
                     }
                 }
             }
@@ -797,10 +911,10 @@ impl Orphans {
         }
     }
 
-    fn checked(&self) -> Vec<PathBuf> {
+    fn checked(&self) -> Vec<(PathBuf, Verdict)> {
         let rows = self.rows.iter().flatten();
-        rows.filter(|r| r.checked)
-            .map(|r| r.leftover.path.clone())
+        rows.filter(|r| r.checked && !r.verdict.is_blocked())
+            .map(|r| (r.leftover.path.clone(), r.verdict.clone()))
             .collect()
     }
 
@@ -822,7 +936,13 @@ impl Orphans {
             return false;
         };
         let mut clicked = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let select = ui.add_enabled_ui(measured, select_buttons).inner;
+            if let Some(select) = select {
+                for row in rows.iter_mut() {
+                    row.checked = select && row.verdict.is_safe();
+                }
+            }
             let chosen = rows.iter().filter(|r| r.checked);
             let (count, size) = (
                 chosen.clone().count(),
@@ -847,19 +967,28 @@ impl Orphans {
             list::placeholder(ui, "Tidak ada sisa yatim yang ditemukan.");
             return false;
         }
-        let now = SystemTime::now();
         let columns = [("Ukuran", 80.0), ("Diubah", 100.0)];
         list::table(ui, "Mungkin yatim", &columns, rows.len(), |ui, i, rect| {
             let orphan = &mut rows[i];
             let row = Row {
                 path: &orphan.leftover.path,
-                check: orphan.checked.into(),
+                check: if orphan.verdict.is_blocked() {
+                    Check::Locked
+                } else {
+                    orphan.checked.into()
+                },
                 indent: 0.0,
-                tags: orphan_tags(orphan.leftover.modified, now),
+                tags: vec![if orphan.confirmed {
+                    ("aplikasi sudah terhapus".into(), DIM)
+                } else {
+                    ("mungkin yatim".into(), DIM)
+                }],
                 cells: vec![
                     size_cell(orphan.sized.then_some(orphan.leftover.size)),
                     date_cell(orphan.leftover.modified),
                 ],
+                verdict: &orphan.verdict,
+                used_by: orphan.used_by(),
             };
             match list::path_row(ui, rect, &row, &columns) {
                 Some(Hit::Toggle) => orphan.checked = !orphan.checked,
@@ -868,14 +997,6 @@ impl Orphans {
             }
         });
         clicked
-    }
-}
-
-fn orphan_tags(modified: Option<SystemTime>, now: SystemTime) -> Vec<list::Tag> {
-    if is_recent(modified, now) {
-        vec![(RECENT_BADGE.into(), AMBER)]
-    } else {
-        vec![("mungkin".into(), DIM)]
     }
 }
 
@@ -991,18 +1112,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_recent_orphans_are_badged() {
-        let now = SystemTime::now();
-        let day = Duration::from_secs(86_400);
-        assert!(is_recent(None, now));
-        assert!(is_recent(Some(now + day), now));
-        assert!(is_recent(Some(now - 29 * day), now));
-        assert!(!is_recent(Some(now - 31 * day), now));
-        assert_eq!(orphan_tags(None, now)[0].0, RECENT_BADGE);
-        assert_eq!(orphan_tags(Some(now - 31 * day), now)[0].0, "mungkin");
-    }
-
-    #[test]
     fn unreadable_app_list_refuses_every_removal() {
         let own = app("Foozle", "com.contoh.foozle", Path::new("/x/Foozle.app"));
         let paths = [
@@ -1051,6 +1160,7 @@ mod tests {
             path,
             size: Some(1),
             claimed,
+            protected: None,
             // Walau tercentang, yang terkunci tetap tidak ikut.
             checked: true,
         };
@@ -1083,13 +1193,24 @@ mod tests {
             modified: None,
         };
         let task = Task::spawn(&ctx, move |feed| {
-            feed.send(OrphanMessage::Found(vec![orphan]));
+            feed.send(OrphanMessage::Found(vec![Orphan::new(
+                orphan,
+                true,
+                Vec::new(),
+            )]));
         });
         let mut orphans = Orphans { rows: None, task };
         orphans.task.join();
         orphans.poll();
         assert_eq!(orphans.rows.as_ref().map(Vec::len), Some(1));
         assert!(orphans.checked().is_empty());
+        let row = &mut orphans.rows.as_mut().unwrap()[0];
+        // Sebelum isinya diukur, waktu ubahnya belum pasti.
+        assert!(!row.verdict.is_safe());
+        row.leftover.modified = Some(SystemTime::UNIX_EPOCH);
+        row.sized = true;
+        row.judge();
+        assert!(row.verdict.is_safe(), "{:?}", row.verdict);
         tab.panel = Panel::Orphans(orphans);
         draw(&mut tab);
     }
@@ -1108,6 +1229,57 @@ mod tests {
         let (kills, _) = stop_targets(app, &apps, false, &procs, &paths);
         // `Plan` melewati proses yang semua path-nya ditolak pemeriksaan ulang.
         assert_eq!(kills[0].paths, std::slice::from_ref(&app.location));
+    }
+
+    #[test]
+    fn select_safe_ticks_only_safe_leftovers() {
+        let ctx = egui::Context::default();
+        let row = |path: &str, claimed, protected| Leftover {
+            path: path.into(),
+            size: Some(1),
+            claimed,
+            protected,
+            checked: true,
+        };
+        let mut detail = Detail {
+            app: app("Foozle", "com.contoh.foozle", Path::new("/x/Foozle.app")),
+            location_claimed: false,
+            leftovers: Some(vec![
+                row("/U/a/Library/Caches/com.contoh.foozle", false, None),
+                row("/U/a/Library/Application Support/Foozle", false, None),
+                row("/U/a/Library/Logs/Foozle", true, None),
+                row("/U/a/Library/Logs/Foozle2", false, Some("folder sistem")),
+            ]),
+            task: Task::spawn(&ctx, |_| {}),
+        };
+        let mut click = |text: &str| {
+            let mut run = |events| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        detail.show(ui, &[], &[]);
+                    });
+                })
+            };
+            run(Vec::new());
+            let pos = super::super::position_of(&run(Vec::new()).shapes, text);
+            run(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            let rows = detail.leftovers.iter().flatten();
+            rows.map(|l| l.checked).collect::<Vec<_>>()
+        };
+        assert_eq!(click(SELECT_SAFE), [true, false, false, false]);
+        assert_eq!(click(CLEAR), [false; 4]);
     }
 
     #[test]
@@ -1134,6 +1306,11 @@ mod tests {
         let stopped: Vec<_> = kills.iter().map(|k| k.target.key.0).collect();
         assert_eq!(stopped, [3, 1]);
         assert_eq!(kills[1].paths, paths);
+        // Ringkasan panel menyebut proses yang sama dengan dialognya.
+        let (mut shown, helpers) = running_processes(app, &apps, false, &procs);
+        shown.extend(helpers);
+        let shown: Vec<_> = shown.iter().map(|p| p.pid).collect();
+        assert_eq!(shown, [3, 1, 2]);
         assert!(untouched.len() == 1 && untouched[0].contains("PID 2"));
     }
 
