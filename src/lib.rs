@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod dupes;
 pub mod files;
 pub mod gpu;
+pub mod gui;
 pub mod identify;
 pub mod ports;
 pub mod procs;

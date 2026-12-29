@@ -1,0 +1,566 @@
+//! Jendela utama: tema, sidebar, dialog konfirmasi, dan toast. Semua logika ada
+//! di modul inti; kerja lambat selalu di thread latar.
+
+mod monitor;
+
+use eframe::egui::{self, Color32, Rect, Rounding, Stroke, pos2, vec2};
+use std::time::{Duration, Instant};
+
+pub(crate) const BACKGROUND: Color32 = Color32::from_rgb(0x14, 0x16, 0x1c);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x27);
+/// Permukaan di atas panel: chip, tombol, baris yang ditunjuk.
+pub(crate) const RAISED: Color32 = Color32::from_rgb(0x28, 0x2c, 0x37);
+pub(crate) const BORDER: Color32 = Color32::from_rgb(0x32, 0x37, 0x44);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xee);
+pub(crate) const DIM: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xb3);
+pub(crate) const TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
+pub(crate) const VIOLET: Color32 = Color32::from_rgb(0x8b, 0x5c, 0xf6);
+pub(crate) const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+pub(crate) const AMBER: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
+pub(crate) const RADIUS: f32 = 8.0;
+const SIDEBAR_WIDTH: f32 = 180.0;
+
+/// Warna aksen pada posisi `t` (0 = teal, 1 = ungu).
+pub(crate) fn accent(t: f32) -> Color32 {
+    TEAL.lerp_to_gamma(VIOLET, t.clamp(0.0, 1.0))
+}
+
+/// Persegi membulat berisi gradasi aksen dari kiri ke kanan.
+pub(crate) fn gradient_rect(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
+    let mut outline = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(
+        &mut outline,
+        rect,
+        Rounding::same(radius.min(rect.height() / 2.0)),
+    );
+    let color = |x: f32| accent((x - rect.left()) / rect.width()).gamma_multiply(opacity);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), color(rect.center().x));
+    for p in &outline {
+        mesh.colored_vertex(*p, color(p.x));
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Dialog konfirmasi bersama untuk semua aksi paksa.
+pub struct Confirm {
+    pub title: String,
+    /// Penjelasan akibat aksi, di atas daftar.
+    pub note: String,
+    /// Yang akan dihentikan atau dihapus, satu per baris.
+    pub lines: Vec<String>,
+    /// Tampilkan pilihan "Hapus permanen" (awalnya tidak dicentang).
+    pub permanent_toggle: bool,
+    pub ok_label: String,
+    /// Dipanggil sekali di thread UI saat user setuju, dengan isi pilihan
+    /// "Hapus permanen". Kerja lambat harus dipindah ke thread latar.
+    pub on_ok: Box<dyn FnOnce(bool)>,
+}
+
+struct OpenConfirm {
+    confirm: Confirm,
+    permanent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    Ok,
+    Cancel,
+}
+
+impl OpenConfirm {
+    fn show(&mut self, ctx: &egui::Context) -> Option<Answer> {
+        let mut answer = ctx
+            .input(|i| i.key_pressed(egui::Key::Escape))
+            .then_some(Answer::Cancel);
+        let screen = ctx.screen_rect();
+        // Lapisan gelap juga menahan klik dan gulir ke jendela di bawahnya.
+        egui::Area::new("confirm_backdrop".into())
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+            });
+        egui::Area::new("confirm".into())
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(RADIUS * 1.5)
+                    .inner_margin(22.0)
+                    .show(ui, |ui| {
+                        ui.set_width(480.0);
+                        if let Some(a) = self.contents(ui, screen.height()) {
+                            answer = Some(a);
+                        }
+                    });
+            });
+        answer
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, screen_height: f32) -> Option<Answer> {
+        let c = &self.confirm;
+        ui.label(egui::RichText::new(&c.title).size(19.0).strong());
+        if !c.note.is_empty() {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(&c.note).color(DIM));
+        }
+        ui.add_space(8.0);
+        egui::Frame::none()
+            .fill(BACKGROUND)
+            .rounding(RADIUS)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height((screen_height - 320.0).clamp(80.0, 280.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for line in &c.lines {
+                            ui.add(egui::Label::new(line).truncate());
+                        }
+                    });
+            });
+        if c.permanent_toggle {
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.permanent,
+                "Hapus permanen (tidak bisa dikembalikan)",
+            );
+        }
+        ui.add_space(12.0);
+        // Tinggi dibatasi: tanpa ini dialog mempertahankan tinggi dialog sebelumnya.
+        let buttons = vec2(ui.available_width(), 34.0);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(buttons, layout, |ui| {
+            let ok = egui::Button::new(
+                egui::RichText::new(&c.ok_label)
+                    .color(Color32::WHITE)
+                    .strong(),
+            )
+            .fill(Color32::from_rgb(0xc8, 0x36, 0x3c))
+            .min_size(vec2(130.0, 34.0));
+            let ok = ui.add(ok).clicked();
+            let cancel = ui.add(egui::Button::new("Batal").min_size(vec2(90.0, 34.0)));
+            match (ok, cancel.clicked()) {
+                (_, true) => Some(Answer::Cancel),
+                (true, _) => Some(Answer::Ok),
+                _ => None,
+            }
+        })
+        .inner
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    Success,
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Toast {
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+impl Toast {
+    pub fn new(kind: ToastKind, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Toast { kind, text }
+    }
+
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(match self.kind {
+            ToastKind::Error => 10,
+            _ => 5,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Toasts(Vec<(Toast, Instant)>);
+
+impl Toasts {
+    fn extend(&mut self, toasts: Vec<Toast>) {
+        let now = Instant::now();
+        self.0.extend(toasts.into_iter().map(|t| (t, now)));
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
+        self.0.retain(|(t, born)| born.elapsed() < t.lifetime());
+        if self.0.is_empty() {
+            return;
+        }
+        let mut closed = None;
+        egui::Area::new("toasts".into())
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+            .show(ctx, |ui| {
+                for (i, (toast, _)) in self.0.iter().enumerate() {
+                    if toast_card(ui, toast) {
+                        closed = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = closed {
+            self.0.remove(i);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+/// `true` bila diklik untuk ditutup.
+fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> bool {
+    let color = match toast.kind {
+        ToastKind::Success => TEAL,
+        ToastKind::Info => DIM,
+        ToastKind::Error => RED,
+    };
+    let card = egui::Frame::none()
+        .fill(RAISED)
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.6)))
+        .rounding(RADIUS)
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(320.0);
+            ui.horizontal_top(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.add(egui::Label::new(&toast.text).wrap().selectable(false));
+            });
+        });
+    card.response
+        .interact(egui::Sense::click())
+        .on_hover_text("Klik untuk menutup")
+        .clicked()
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Tab {
+    Uninstall,
+    Files,
+    Monitor,
+}
+
+struct App {
+    tab: Tab,
+    monitor: monitor::Monitor,
+    confirm: Option<OpenConfirm>,
+    toasts: Toasts,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        App {
+            tab: Tab::Monitor,
+            monitor: monitor::Monitor::new(ctx),
+            confirm: None,
+            toasts: Toasts::default(),
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            let (logo, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+            gradient_rect(ui.painter(), logo, 7.0, 1.0);
+            ui.label(egui::RichText::new("RilsCleaner").size(17.0).strong());
+        });
+        ui.add_space(22.0);
+        for (tab, icon, name) in [
+            (Tab::Uninstall, BROOM, "Uninstaller"),
+            (Tab::Files, "📦", "File Besar"),
+            (Tab::Monitor, "📊", "Monitor"),
+        ] {
+            if tab_button(ui, icon, name, self.tab == tab) {
+                self.tab = tab;
+            }
+        }
+    }
+}
+
+const BROOM: &str = "🧹";
+
+/// 🧹 tidak ada di font bawaan egui, jadi digambar sendiri.
+fn paint_broom(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    painter.line_segment(
+        [c + vec2(7.0, -7.0), c + vec2(0.0, 0.0)],
+        Stroke::new(2.0_f32, color),
+    );
+    let bristles = [(-1.5, -3.5), (3.5, 1.5), (0.0, 7.5), (-7.5, 0.0)];
+    painter.add(egui::Shape::convex_polygon(
+        bristles.map(|(x, y)| c + vec2(x, y)).to_vec(),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn tab_button(ui: &mut egui::Ui, icon: &str, name: &str, active: bool) -> bool {
+    let size = vec2(ui.available_width(), 38.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, name)
+    });
+    let painter = ui.painter();
+    if active {
+        gradient_rect(painter, rect, RADIUS, 0.28);
+        let bar = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(3.0, 18.0));
+        painter.rect_filled(bar, 2.0, TEAL);
+    } else if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, RADIUS, RAISED);
+    }
+    let color = if active { TEXT } else { DIM };
+    let text = |x: f32, size: f32, text: &str| {
+        painter.text(
+            pos2(rect.left() + x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(size),
+            color,
+        );
+    };
+    if icon == BROOM {
+        paint_broom(painter, pos2(rect.left() + 22.0, rect.center().y), color);
+    } else {
+        text(14.0, 16.0, icon);
+    }
+    text(42.0, 14.0, name);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn coming_soon(ui: &mut egui::Ui, name: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.label(egui::RichText::new(format!("{name} belum tersedia di versi ini.")).color(DIM));
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.toasts.extend(self.monitor.poll());
+
+        let modal = self.confirm.is_some();
+        egui::SidePanel::left("sidebar")
+            .exact_width(SIDEBAR_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(10.0))
+            .show(ctx, |ui| {
+                if modal {
+                    ui.disable();
+                }
+                self.sidebar(ui);
+            });
+        let mut request = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BACKGROUND).inner_margin(20.0))
+            .show(ctx, |ui| {
+                // Juga mencegah tombol di bawah dialog dipicu lewat keyboard.
+                if modal {
+                    ui.disable();
+                }
+                match self.tab {
+                    Tab::Uninstall => coming_soon(ui, "Uninstaller"),
+                    Tab::Files => coming_soon(ui, "File Besar"),
+                    Tab::Monitor => request = self.monitor.show(ui),
+                }
+            });
+        if let Some(confirm) = request {
+            self.confirm = Some(OpenConfirm {
+                confirm,
+                permanent: false,
+            });
+            ctx.request_repaint();
+        } else if let Some(answer) = self.confirm.as_mut().and_then(|c| c.show(ctx))
+            && let Some(open) = self.confirm.take()
+            && answer == Answer::Ok
+        {
+            (open.confirm.on_ok)(open.permanent);
+        }
+        self.toasts.show(ctx);
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut(|style| {
+        use egui::{FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Heading, FontId::proportional(22.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.button_padding = vec2(12.0, 6.0);
+
+        let v = &mut style.visuals;
+        v.panel_fill = BACKGROUND;
+        v.window_fill = PANEL;
+        v.window_stroke = Stroke::new(1.0_f32, BORDER);
+        v.window_rounding = Rounding::same(RADIUS);
+        v.menu_rounding = Rounding::same(RADIUS);
+        v.extreme_bg_color = PANEL;
+        v.selection.bg_fill = TEAL.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0_f32, TEAL);
+        for (w, fill, stroke) in [
+            (&mut v.widgets.noninteractive, PANEL, BORDER),
+            (&mut v.widgets.inactive, RAISED, BORDER),
+            (&mut v.widgets.hovered, BORDER, DIM),
+            (&mut v.widgets.active, BORDER, TEAL),
+        ] {
+            w.rounding = Rounding::same(RADIUS);
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0_f32, stroke);
+            w.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        }
+    });
+}
+
+/// Font bawaan egui tidak punya semua huruf nama proses (mis. aksara Asia);
+/// pakai font sistem sebagai cadangan.
+fn add_fallback_font(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    ];
+    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("fallback".into(), egui::FontData::from_owned(bytes));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("fallback".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+pub fn run() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RilsCleaner")
+            .with_app_id("rilscleaner")
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([1040.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RilsCleaner",
+        options,
+        Box::new(|cc| {
+            apply_theme(&cc.egui_ctx);
+            add_fallback_font(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx)))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn open(called: &Rc<Cell<Option<bool>>>) -> OpenConfirm {
+        let called = called.clone();
+        OpenConfirm {
+            confirm: Confirm {
+                title: "Hentikan?".into(),
+                note: String::new(),
+                lines: vec!["node".into()],
+                permanent_toggle: true,
+                ok_label: "Hentikan".into(),
+                on_ok: Box::new(move |permanent| called.set(Some(permanent))),
+            },
+            permanent: false,
+        }
+    }
+
+    fn press(key: egui::Key) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Aksi paksa tidak boleh jalan hanya karena user menekan Enter.
+    #[test]
+    fn confirm_needs_an_explicit_choice() {
+        let ctx = egui::Context::default();
+        let called = Rc::new(Cell::new(None));
+        let mut dialog = open(&called);
+        let mut answers = Vec::new();
+        for input in [
+            egui::RawInput::default(),
+            press(egui::Key::Enter),
+            press(egui::Key::Escape),
+        ] {
+            let _ = ctx.run(input, |ctx| answers.push(dialog.show(ctx)));
+        }
+        assert_eq!(answers, [None, None, Some(Answer::Cancel)]);
+        assert_eq!(called.get(), None);
+        assert!(!dialog.permanent);
+    }
+
+    /// egui mengingat ukuran dialog; dialog pendek tidak boleh mewarisi tinggi
+    /// dialog panjang sebelumnya.
+    #[test]
+    fn dialog_height_follows_its_contents() {
+        let ctx = egui::Context::default();
+        let mut heights = Vec::new();
+        for count in [1, 6, 1] {
+            let mut dialog = open(&Rc::default());
+            dialog.confirm.lines = vec!["node".into(); count];
+            for _ in 0..3 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    dialog.show(ctx);
+                });
+            }
+            let rect = ctx.memory(|m| m.area_rect("confirm")).unwrap();
+            heights.push(rect.height());
+        }
+        assert!(heights[1] > heights[0] + 50.0, "{heights:?}");
+        assert!((heights[2] - heights[0]).abs() < 1.0, "{heights:?}");
+    }
+
+    #[test]
+    fn sidebar_icons_have_glyphs() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let font = egui::FontId::proportional(16.0);
+            for icon in ['📦', '📊'] {
+                assert!(ctx.fonts(|f| f.has_glyph(&font, icon)), "{icon}");
+            }
+        });
+    }
+}
