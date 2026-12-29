@@ -107,6 +107,72 @@ const SHARED_COMPONENTS: &[&str] = &[
     "entrabroker",
 ];
 
+/// Kata yang lazim di nama aplikasi, jadi tidak menunjuk satu produk.
+const COMMON_WORDS: &[&str] = &[
+    "and",
+    "audio",
+    "background",
+    "browser",
+    "chat",
+    "cloud",
+    "code",
+    "community",
+    "control",
+    "disk",
+    "docs",
+    "documents",
+    "download",
+    "downloads",
+    "edition",
+    "editor",
+    "file",
+    "files",
+    "for",
+    "free",
+    "game",
+    "games",
+    "image",
+    "linux",
+    "mail",
+    "manager",
+    "media",
+    "messenger",
+    "mini",
+    "monitor",
+    "music",
+    "new",
+    "office",
+    "open",
+    "photo",
+    "photos",
+    "pictures",
+    "player",
+    "pro",
+    "professional",
+    "reader",
+    "remote",
+    "runtime",
+    "sdk",
+    "server",
+    "software",
+    "studio",
+    "system",
+    "team",
+    "terminal",
+    "text",
+    "the",
+    "tool",
+    "tools",
+    "version",
+    "video",
+    "videos",
+    "viewer",
+    "visual",
+    "web",
+    "windows",
+    "with",
+];
+
 /// Milik sistem operasi atau pustaka yang dipakai banyak aplikasi.
 const SYSTEM_ENTRIES: &[&str] = &[
     ".cfusertextencoding",
@@ -393,36 +459,148 @@ fn platform_apps() -> Vec<InstalledApp> {
             let Ok(key) = list.open_subkey_with_flags(&key, KEY_READ | view) else {
                 continue;
             };
-            let text = |name: &str| {
-                let value = key.get_value::<String, _>(name).ok()?;
-                let value = value.trim().trim_matches('"').trim();
-                (!value.is_empty()).then(|| value.to_string())
-            };
-            // Komponen dan pembaruan tidak tampil di daftar aplikasi Windows.
             let component = key
                 .get_value::<u32, _>("SystemComponent")
-                .is_ok_and(|v| v == 1)
-                || text("ParentKeyName").is_some();
-            let Some(name) = text("DisplayName").filter(|_| !component) else {
-                continue;
-            };
-            apps.push(InstalledApp {
-                name,
-                id: None,
-                location: text("InstallLocation")
-                    .map(PathBuf::from)
-                    .unwrap_or_default(),
-                // Tanda kutipnya bagian dari perintah.
-                uninstaller: key
-                    .get_value::<String, _>("UninstallString")
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty()),
-                size: 0,
-            });
+                .is_ok_and(|v| v == 1);
+            apps.extend(registry_app(
+                |name| key.get_value::<String, _>(name).ok(),
+                component,
+            ));
         }
     }
     apps
+}
+
+/// Aplikasi dari nilai teks satu kunci `Uninstall`. Komponen dan pembaruan
+/// dilewati karena juga tidak tampil di daftar aplikasi Windows.
+#[cfg(any(windows, test))]
+fn registry_app(
+    value: impl Fn(&str) -> Option<String>,
+    system_component: bool,
+) -> Option<InstalledApp> {
+    let text = |key: &str| {
+        let value = value(key)?.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    if system_component || text("ParentKeyName").is_some() {
+        return None;
+    }
+    let name = text("DisplayName")?;
+    let uninstaller = text("UninstallString");
+    let location = text("InstallLocation")
+        .map(|l| l.trim_matches('"').trim().to_string())
+        .filter(|l| is_own_folder(&windows_parts(l)))
+        .or_else(|| program_folder(&name, uninstaller.as_deref()?))
+        .or_else(|| program_folder(&name, &text("DisplayIcon")?))
+        .map(PathBuf::from)
+        .filter(|l| !cfg!(windows) || is_protected_path(l).is_none())
+        .unwrap_or_default();
+    Some(InstalledApp {
+        name,
+        id: None,
+        location,
+        uninstaller,
+        size: 0,
+    })
+}
+
+/// Folder aplikasi dari baris perintah atau ikon, bila pasti bukan folder
+/// bersama. Di luar tempat pemasangan biasa, nama foldernya harus menyebut
+/// aplikasinya.
+#[cfg(any(windows, test))]
+fn program_folder(name: &str, command: &str) -> Option<String> {
+    let program = windows_program(command)?;
+    let mut parts = windows_parts(program);
+    parts.pop()?;
+    let base = install_base(&parts);
+    // "Chrome\Application\120.0.1\Installer" berada di dalam folder aplikasi.
+    while parts.last().is_some_and(|p| is_inner_folder(p)) {
+        parts.pop();
+    }
+    let last = *parts.last()?;
+    if !is_own_folder(&parts) || !is_distinctive(last) {
+        return None;
+    }
+    let first = parts.get(base).filter(|_| base > 0);
+    let trusted = match first {
+        Some(first) => is_vendor(first) || !is_system_entry(first),
+        None => {
+            let folder = squash(last);
+            distinctive_words(name).any(|w| folder.starts_with(&w))
+        }
+    };
+    trusted.then(|| parts.join("\\"))
+}
+
+/// Path program dari perintah berkutip maupun tidak, atau dari ikon `path,0`.
+#[cfg(any(windows, test))]
+fn windows_program(command: &str) -> Option<&str> {
+    if let Some(rest) = command.strip_prefix('"') {
+        return rest.split('"').next();
+    }
+    // Path tanpa kutip boleh berspasi, jadi akhirnya ditentukan ekstensinya.
+    let lower = command.to_ascii_lowercase();
+    [".exe", ".ico", ".dll"]
+        .iter()
+        .flat_map(|ext| lower.match_indices(ext).map(|(at, ext)| at + ext.len()))
+        .filter(|end| matches!(lower.as_bytes().get(*end), None | Some(b' ' | b',' | b'"')))
+        .min()
+        .map(|end| &command[..end])
+}
+
+#[cfg(any(windows, test))]
+fn windows_parts(path: &str) -> Vec<&str> {
+    path.split(['\\', '/']).filter(|p| !p.is_empty()).collect()
+}
+
+/// Jumlah komponen folder tempat aplikasi biasa dipasang di awal `parts`, atau
+/// 0 bila di tempat lain.
+#[cfg(any(windows, test))]
+fn install_base(parts: &[&str]) -> usize {
+    let lower: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
+    let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
+    match lower.as_slice() {
+        [
+            _,
+            "program files" | "program files (x86)" | "programdata",
+            ..,
+        ] => 2,
+        [_, "users", _, "appdata", "local", "programs", ..] => 6,
+        [_, "users", _, "appdata", "local" | "roaming", ..] => 5,
+        _ => 0,
+    }
+}
+
+/// Folder absolut yang tidak memuat aplikasi lain.
+#[cfg(any(windows, test))]
+fn is_own_folder(parts: &[&str]) -> bool {
+    let (Some(drive), Some(last)) = (parts.first(), parts.last()) else {
+        return false;
+    };
+    let absolute = drive.len() == 2 && drive.ends_with(':');
+    let top = parts.get(1).map(|p| p.to_lowercase()).unwrap_or_default();
+    let shared = parts.iter().any(|p| {
+        let p = p.to_lowercase();
+        matches!(
+            p.as_str(),
+            ".." | "common files" | "package cache" | "installshield installation information"
+        )
+    });
+    absolute
+        && !shared
+        && parts.len() > install_base(parts).max(1)
+        && top != "windows"
+        && !(top == "users" && parts.len() <= 3)
+        && !is_vendor(last)
+}
+
+#[cfg(any(windows, test))]
+fn is_inner_folder(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "app" | "application" | "bin" | "installer" | "resources" | "uninstall" | "uninstaller"
+    ) || is_version(lower.strip_prefix("app-").unwrap_or(&lower))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -650,17 +828,80 @@ fn matches_id(app: &InstalledApp, candidate: &str) -> bool {
 }
 
 fn matches_name(app: &InstalledApp, candidate: &str) -> bool {
-    is_distinctive(&app.name)
+    let candidate_name = squash(candidate);
+    [app.name.as_str(), versionless(&app.name)]
+        .iter()
+        .any(|name| is_distinctive(name) && candidate_name == squash(name))
         && !is_system_entry(candidate)
-        && squash(candidate) == squash(&app.name)
+}
+
+/// Buang versi bertitik dan keterangan arsitektur, bahasa, atau cakupan di
+/// akhir nama: "Cursor 1.2.3 (User)" menjadi "Cursor". Angka tunggal dan
+/// keterangan lain seperti "(Beta)" dibiarkan karena bisa berarti produk lain.
+fn versionless(name: &str) -> &str {
+    let mut name = name.trim();
+    loop {
+        let shorter = match name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")) {
+            Some((rest, note)) => note
+                .split([' ', ','])
+                .filter(|w| !w.is_empty())
+                .all(is_qualifier)
+                .then_some(rest),
+            None => name
+                .rsplit_once(' ')
+                .filter(|(_, last)| last.contains('.') && is_version(last))
+                .map(|(rest, _)| rest.strip_suffix(" version").unwrap_or(rest)),
+        };
+        match shorter {
+            Some(rest) => name = rest.trim_end(),
+            None => return name,
+        }
+    }
+}
+
+fn is_version(text: &str) -> bool {
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    text.starts_with(|c: char| c.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_qualifier(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    let locale = lower.len() == 5
+        && lower.bytes().enumerate().all(|(i, b)| {
+            if i == 2 {
+                b == b'-'
+            } else {
+                b.is_ascii_alphabetic()
+            }
+        });
+    locale
+        || is_version(&lower)
+        || matches!(
+            lower.as_str(),
+            "x64" | "x86" | "arm64" | "amd64" | "64-bit" | "32-bit" | "bit" | "user" | "system"
+        )
 }
 
 /// Cukup khas untuk menunjuk satu aplikasi.
 fn is_distinctive(name: &str) -> bool {
     let squashed = squash(name);
-    squashed.chars().count() >= 3
-        && !GENERIC_NAMES.contains(&squashed.as_str())
-        && !SHARED_VENDORS.contains(&name.to_lowercase().as_str())
+    squashed.chars().count() >= 3 && !GENERIC_NAMES.contains(&squashed.as_str()) && !is_vendor(name)
+}
+
+fn is_vendor(name: &str) -> bool {
+    SHARED_VENDORS.contains(&name.to_lowercase().as_str())
+}
+
+/// Kata khas dari nama atau id, huruf kecil: `brave` dari "Brave Web Browser".
+fn distinctive_words(text: &str) -> impl Iterator<Item = String> {
+    name_words(text).filter(|w| !COMMON_WORDS.contains(&w.as_str()))
+}
+
+fn name_words(text: &str) -> impl Iterator<Item = String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| is_distinctive(w) && !w.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_lowercase)
 }
 
 fn squash(name: &str) -> String {
@@ -699,7 +940,7 @@ pub fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf> {
         .filter(|id| id.split('.').count() >= 3)
         .and_then(|id| id.split('.').nth(1))
         .map(squash);
-    let app_name = squash(&app.name);
+    let app_name = squash(versionless(&app.name));
     let mut found = Vec::new();
     for root in roots {
         for path in children(root) {
@@ -713,10 +954,15 @@ pub fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf> {
                 continue;
             }
             let parent = squash(&name);
+            let own_vendor = vendor.as_ref() == Some(&parent);
+            let parent_name = name;
             for child in children(&path) {
                 let name = file_name(&child);
-                let in_vendor = vendor.as_ref() == Some(&parent) && matches_name(app, &name);
-                let vendor_and_name = is_distinctive(&app.name)
+                let in_vendor = own_vendor && matches_name(app, &name);
+                // "Google/Chrome" milik "Google Chrome", tetapi "obsidian/Backup"
+                // bukan milik "Obsidian Backup".
+                let vendor_and_name = (own_vendor || is_vendor(&parent_name))
+                    && is_distinctive(&app_name)
                     && !squash(&name).is_empty()
                     && format!("{parent}{}", squash(&name)) == app_name;
                 if matches_id(app, &name) || in_vendor || vendor_and_name {
@@ -737,21 +983,24 @@ pub fn find_leftovers(app: &InstalledApp, roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Apakah `path` lebih tepat (atau sama tepatnya) dianggap milik aplikasi lain
 /// di `apps`. Misalnya `com.google.Chrome.canary` cocok dengan Chrome sebagai
 /// turunan id, padahal milik Chrome Canary bila itu terpasang.
+///
+/// Begitu juga isi folder milik aplikasi lain, misalnya `obsidian/Backup`.
 pub fn is_claimed_by_other(app: &InstalledApp, apps: &[InstalledApp], path: &Path) -> bool {
-    let name = file_name(path);
-    let strength = |a: &InstalledApp| {
-        if matches_name(a, &name) {
-            Some(usize::MAX)
-        } else if matches_id(a, &name) {
-            a.id.as_ref().map(String::len)
-        } else {
-            None
+    let strength = |a: &InstalledApp, name: &str| {
+        if !matches_name(a, name) {
+            return matches_id(a, name).then(|| a.id.as_ref().map_or(0, String::len));
         }
+        // Nama persis lebih kuat daripada nama tanpa versi.
+        let exact = squash(name) == squash(&a.name);
+        Some(if exact { usize::MAX } else { usize::MAX - 1 })
     };
-    let own = strength(app);
-    apps.iter()
-        .filter(|other| *other != app)
-        .any(|other| strength(other).is_some_and(|s| Some(s) >= own))
+    let names = [Some(path), path.parent()].map(|p| p.map(file_name).unwrap_or_default());
+    names.iter().any(|name| {
+        let own = strength(app, name);
+        apps.iter()
+            .filter(|other| *other != app)
+            .any(|other| strength(other, name).is_some_and(|s| Some(s) >= own))
+    })
 }
 
 /// PID proses yang programnya berada di dalam lokasi aplikasi.
@@ -848,13 +1097,26 @@ struct Installed<'a> {
     names: HashSet<String>,
     /// Bagian id yang khas, misalnya `tailscale` dari `io.tailscale.ipn`.
     segments: HashSet<String>,
+    /// Kata khas dari nama dan id satu bagian, misalnya `brave` dari
+    /// `brave-browser` yang menyimpan datanya di `BraveSoftware`.
+    words: HashSet<String>,
+    /// Semua kata nama, termasuk yang lazim; hanya untuk nama entri yang utuh
+    /// sama, misalnya `Code` milik Visual Studio Code.
+    all_words: HashSet<String>,
 }
 
 impl<'a> Installed<'a> {
     fn new(apps: &'a [InstalledApp]) -> Self {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
+        let mut words = HashSet::new();
+        let mut all_words = HashSet::new();
         for app in apps {
+            let single_id = app.id.as_deref().filter(|id| !id.contains('.'));
+            for text in [Some(app.name.as_str()), single_id].into_iter().flatten() {
+                words.extend(distinctive_words(text));
+                all_words.extend(name_words(text));
+            }
             ids.extend(app.id.as_ref().map(|id| id.to_lowercase()));
             names.insert(squash(&app.name));
             // "Foo 2.1 (x64)" menyimpan datanya di "Foo".
@@ -877,6 +1139,8 @@ impl<'a> Installed<'a> {
             ids,
             names,
             segments,
+            words,
+            all_words,
         }
     }
 
@@ -886,17 +1150,21 @@ impl<'a> Installed<'a> {
         }
         let lower = strip_group(name).to_lowercase();
         let entry = stem(&lower);
-        if self.ids.contains(entry) {
+        if self.ids.contains(entry) || self.all_words.contains(entry) {
             return true;
         }
         // "rune-opencode.stable" milik OpenCode: namanya ada sebagai kata utuh.
         if entry
             .split(|c: char| !c.is_alphanumeric())
-            .any(|word| self.names.contains(word))
+            .any(|word| self.names.contains(word) || self.words.contains(word))
         {
             return true;
         }
-        let starts_with_name = |text: &str| self.names.iter().any(|n| text.starts_with(n.as_str()));
+        let long_words = || self.words.iter().filter(|w| is_word(w));
+        let starts_with_name = |text: &str| {
+            let mut names = self.names.iter().chain(long_words());
+            names.any(|n| text.starts_with(n.as_str()))
+        };
         if !entry.contains('.') || !is_reverse_dns(name) {
             let plain = squash(entry);
             return starts_with_name(&plain)
@@ -1345,6 +1613,188 @@ mod tests {
         assert!(!is_claimed_by_other(&canary, &apps, entry));
         let own = Path::new("/x/com.google.Chrome.plist");
         assert!(!is_claimed_by_other(&chrome, &apps, own));
+    }
+
+    fn registry(values: &[(&str, &str)]) -> Option<InstalledApp> {
+        registry_app(
+            |key| {
+                let found = values.iter().find(|(k, _)| *k == key);
+                found.map(|(_, v)| v.to_string())
+            },
+            false,
+        )
+    }
+
+    fn registry_location(name: &str, key: &str, value: &str) -> String {
+        let app = registry(&[("DisplayName", name), (key, value)]).unwrap();
+        app.location.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn registry_values_become_an_app() {
+        let app = registry(&[
+            ("DisplayName", " Foo Bar "),
+            ("InstallLocation", r#""C:\Program Files\Foo Bar\""#),
+            ("UninstallString", r#" "C:\Lain\unins000.exe" /S "#),
+        ])
+        .unwrap();
+        assert_eq!(app.name, "Foo Bar");
+        assert_eq!(app.id, None);
+        assert_eq!(app.location, Path::new(r"C:\Program Files\Foo Bar\"));
+        assert_eq!(
+            app.uninstaller.as_deref(),
+            Some(r#""C:\Lain\unins000.exe" /S"#)
+        );
+        assert_eq!(app.size, 0);
+
+        assert!(registry(&[("UninstallString", "x")]).is_none());
+        assert!(registry(&[("DisplayName", " ")]).is_none());
+        assert!(registry(&[("DisplayName", "KB1"), ("ParentKeyName", "Foo")]).is_none());
+        assert!(registry_app(|_| Some("Foo".into()), true).is_none());
+    }
+
+    #[test]
+    fn missing_install_location_comes_from_the_uninstaller_or_icon() {
+        let code = r"C:\Users\a\AppData\Local\Programs\Microsoft VS Code";
+        let name = "Microsoft Visual Studio Code (User)";
+        for (key, value) in [
+            (
+                "UninstallString",
+                format!(r#""{code}\unins000.exe" /SILENT"#),
+            ),
+            ("UninstallString", format!(r"{code}\unins000.exe /SILENT")),
+            ("DisplayIcon", format!(r"{code}\Code.exe,0")),
+            ("DisplayIcon", format!(r#""{code}\Code.EXE""#)),
+        ] {
+            assert_eq!(registry_location(name, key, &value), code, "{value}");
+        }
+        // Uninstaller di subfolder umum atau folder versi.
+        assert_eq!(
+            registry_location(
+                "Google Chrome",
+                "UninstallString",
+                r#""C:\Program Files\Google\Chrome\Application\120.0.1\Installer\setup.exe" --uninstall"#
+            ),
+            r"C:\Program Files\Google\Chrome"
+        );
+        // MSI hanya menyebut MsiExec, tetapi ikonnya menunjuk foldernya.
+        let app = registry(&[
+            ("DisplayName", "Foo"),
+            ("InstallLocation", ""),
+            ("UninstallString", "MsiExec.exe /X{AAAA}"),
+            ("DisplayIcon", r"C:\Program Files\Foo\foo.ico"),
+        ]);
+        assert_eq!(app.unwrap().location, Path::new(r"C:\Program Files\Foo"));
+        // Lokasi yang terlalu luas dianggap tidak ada.
+        let app = registry(&[
+            ("DisplayName", "Foo"),
+            ("InstallLocation", r"C:\Program Files\"),
+            ("UninstallString", r"C:\Program Files\Foo\u.exe"),
+        ]);
+        assert_eq!(app.unwrap().location, Path::new(r"C:\Program Files\Foo"));
+    }
+
+    #[test]
+    fn shared_folders_are_never_derived_as_a_location() {
+        for value in [
+            "MsiExec.exe /I{AAAA}",
+            r"C:\Windows\System32\MsiExec.exe /X{AAAA}",
+            r"C:\Windows\Installer\{AAAA}\foo.exe",
+            r"C:\ProgramData\Package Cache\{AAAA}\foo.exe /uninstall",
+            r"C:\Program Files (x86)\InstallShield Installation Information\{A}\foo.exe",
+            r"C:\Program Files\foo.exe",
+            r"C:\Program Files\Common Files\Foo\foo.exe",
+            r"C:\Program Files\Google\foo.exe",
+            r"C:\foo.exe",
+            r"C:\Users\foo\foo.exe",
+            r"C:\Users\foo\Downloads\foo.exe",
+            r"C:\Users\foo\AppData\Local\foo.exe",
+            r"C:\Program Files\Foo\..\foo.exe",
+            r"D:\Games\foo.exe",
+            r"%ProgramFiles%\Foo\foo.exe",
+            r"Foo\foo.exe",
+            "",
+        ] {
+            assert_eq!(
+                registry_location("Foo", "UninstallString", value),
+                "",
+                "{value}"
+            );
+        }
+        // "Launcher" terlalu umum, tetapi induknya bukan milik aplikasi ini.
+        assert_eq!(
+            registry_location("Foo", "UninstallString", r"D:\Games\Launcher\u.exe"),
+            ""
+        );
+    }
+
+    #[test]
+    fn versioned_names_match_their_plain_folder() {
+        let dir = root_with(&["Cursor/", "Cursor Beta/"]);
+        for name in [
+            "Cursor 1.2.3",
+            "Cursor v1.2.3",
+            "Cursor 1.2.3 (User)",
+            "Cursor (x64)",
+            "Cursor (64-bit)",
+        ] {
+            assert_eq!(leftovers(&app(name, None), &dir), ["Cursor"], "{name}");
+        }
+        let dir = root_with(&["Mozilla/Firefox/"]);
+        let firefox = app("Mozilla Firefox (x64 en-US)", None);
+        assert_eq!(leftovers(&firefox, &dir), ["Mozilla/Firefox"]);
+        // Angka tunggal dan keterangan lain bisa berarti aplikasi berbeda.
+        for name in ["Cursor 2", "Cursor2", "Cursor (Beta)"] {
+            assert!(!is_leftover_of(&app(name, None), "Cursor"), "{name}");
+        }
+        for name in ["Google 1.2.3", "Update 1.2.3", "Go 1.2.3"] {
+            let plain = name.split(' ').next().unwrap();
+            assert!(!is_leftover_of(&app(name, None), plain), "{name}");
+        }
+        let old = app("Cursor 1.2.3", None);
+        let apps = [old.clone(), app("Cursor", None)];
+        assert!(is_claimed_by_other(&old, &apps, Path::new("/x/Cursor")));
+        assert!(!is_claimed_by_other(
+            &apps[1],
+            &apps,
+            Path::new("/x/Cursor")
+        ));
+    }
+
+    #[test]
+    fn orphans_exclude_folders_sharing_a_distinctive_word() {
+        let dir = root_with(&[
+            "BraveSoftware/",
+            "Browserino/",
+            "com.brave.Thing/",
+            "Slack/",
+        ]);
+        let by_name = app("Brave Web Browser", Some("x-y"));
+        assert_eq!(orphans(&[by_name], &dir), ["Browserino", "Slack"]);
+        let by_id = app("Peramban", Some("brave-browser"));
+        assert_eq!(orphans(&[by_id], &dir), ["Browserino", "Slack"]);
+        let dir = root_with(&["Code/", "CodeOther/", "vlc/"]);
+        let code = app("Microsoft Visual Studio Code (User)", None);
+        let vlc = app("VLC media player", None);
+        assert_eq!(orphans(&[code, vlc], &dir), ["CodeOther"]);
+        // Hanya untuk mengecualikan yatim, bukan untuk mengklaim sisa.
+        let brave = app("Brave Web Browser", Some("brave-browser"));
+        let dir = root_with(&["BraveSoftware/"]);
+        assert!(leftovers(&brave, &dir).is_empty());
+    }
+
+    #[test]
+    fn folders_inside_another_app_are_not_leftovers() {
+        let dir = root_with(&["obsidian/Backup/", "Obsidian/Backup/", "Acme/Backup/"]);
+        let backup = app("Obsidian Backup", Some("obsidian-backup"));
+        assert!(leftovers(&backup, &dir).is_empty());
+        let vendored = app("Acme Backup", Some("com.acme.tool"));
+        assert_eq!(leftovers(&vendored, &dir), ["Acme/Backup"]);
+
+        let apps = [backup.clone(), app("Obsidian", None)];
+        let nested = Path::new("/x/obsidian/Backup");
+        assert!(is_claimed_by_other(&backup, &apps, nested));
+        assert!(!is_claimed_by_other(&apps[1], &apps, nested));
     }
 
     #[test]
