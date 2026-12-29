@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod artifacts;
 pub mod dupes;
 pub mod files;
 pub mod gpu;
