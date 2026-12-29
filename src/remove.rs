@@ -600,6 +600,11 @@ mod tests {
     #[test]
     fn permission_denied_is_reported_for_elevation() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid tidak punya prasyarat dan tidak pernah gagal.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("dilewati: root mengabaikan izin folder, jadi tidak ada \"izin ditolak\"");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let locked = tmp.path().join("locked");
         let file = locked.join("a");

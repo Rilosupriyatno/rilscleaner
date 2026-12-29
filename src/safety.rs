@@ -293,22 +293,30 @@ mod tests {
         assert!(is_protected_path(Path::new("/SYSTEM/Library")).is_some());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn respects_case_on_linux() {
+        assert!(is_protected_path(Path::new("/usr/share")).is_some());
+        assert!(is_protected_path(Path::new("/USR/share")).is_none());
+    }
+
     #[test]
     fn windows_rules_apply_to_normalized_paths() {
-        let home = "c:/users/a";
+        // `fold` seperti di `normalize`: huruf kecil hanya di macOS/Windows.
+        let home = fold("C:/Users/a");
         for p in [
-            "c:",
-            "c:/windows/system32",
-            "c:/program files",
-            "c:/program files/windowsapps/x",
-            "c:/users",
-            "c:/users/a/appdata",
+            "C:",
+            "C:/Windows/System32",
+            "C:/Program Files",
+            "C:/Program Files/WindowsApps/x",
+            "C:/Users",
+            "C:/Users/a/AppData",
             "//server/share",
         ] {
-            assert!(check(p, home).is_some(), "{p}");
+            assert!(check(&fold(p), &home).is_some(), "{p}");
         }
-        assert!(check("c:/users/a/appdata/local/temp/x", home).is_none());
-        assert!(check("c:/program files/foo", home).is_none());
+        assert!(check(&fold("C:/Users/a/AppData/Local/Temp/x"), &home).is_none());
+        assert!(check(&fold("C:/Program Files/Foo"), &home).is_none());
     }
 
     #[cfg(unix)]

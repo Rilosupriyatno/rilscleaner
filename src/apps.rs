@@ -2140,14 +2140,17 @@ mod tests {
 
     #[test]
     fn orphans_exclude_installed_and_system() {
+        // Perintah bawaan OS; alat seperti git belum tentu terpasang.
+        let command = if cfg!(windows) { "robocopy" } else { "mkdir" };
+        let (plain, vendored) = (format!("{command}/"), format!("com.vendor.{command}/"));
         let dir = root_with(&[
             "com.foo.Bar/",
             "com.apple.Safari/",
             "Microsoft/",
             "com.gone.OldApp/",
             ".DS_Store",
-            "git/",
-            "com.vendor.git/",
+            &plain,
+            &vendored,
             "Updater/",
         ]);
         let found = find_orphan_leftovers(&[bar()], &roots(&dir));
