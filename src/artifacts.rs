@@ -816,14 +816,9 @@ mod tests {
         File::create(path).unwrap();
     }
 
-    fn sparse(path: PathBuf, bytes: u64) {
+    fn filled(path: PathBuf, bytes: u64) {
         touch(path.clone());
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_len(bytes)
-            .unwrap();
+        fs::write(path, vec![7; bytes as usize]).unwrap();
     }
 
     fn mkdir(path: PathBuf) -> PathBuf {
@@ -998,7 +993,7 @@ mod tests {
         let large = tmp.path().join("b");
         for (project, bytes) in [(&small, MB), (&large, 3 * MB)] {
             touch(project.join("Cargo.toml"));
-            sparse(project.join("target/debug/app"), bytes);
+            filled(project.join("target/debug/app"), bytes);
         }
         let found = scan(tmp.path());
         assert_eq!(paths(&found), [large.join("target"), small.join("target")]);
@@ -1208,9 +1203,9 @@ mod tests {
     fn global_caches_only_existing() {
         let home = TempDir::new().unwrap();
         let cache = home.path().join("cache");
-        sparse(home.path().join(".cargo/registry/x.crate"), 10);
+        filled(home.path().join(".cargo/registry/x.crate"), 10);
         let pip = cache.join(if cfg!(windows) { "pip/Cache" } else { "pip" });
-        sparse(pip.join("y"), 20);
+        filled(pip.join("y"), 20);
         let found = global_caches_in(home.path(), Some(&cache));
         assert_eq!(paths(&found), [pip, home.path().join(".cargo/registry")]);
         assert!(found.iter().all(|a| a.kind == ArtifactKind::GlobalCache));
@@ -1223,9 +1218,9 @@ mod tests {
         let old = agent.join("s/000000000001/scratchpad");
         let new = agent.join("s/000000000002/scratchpad");
         let tasks = agent.join("56d7271c-8ac2-4ad6-bef7-662284196216/tasks");
-        sparse(old.join("sub/x"), 30);
-        sparse(new.join("sub/x"), 20);
-        sparse(tasks.join("x.output"), 10);
+        filled(old.join("sub/x"), 30);
+        filled(new.join("sub/x"), 20);
+        filled(tasks.join("x.output"), 10);
         mkdir(agent.join("s/000000000003/lain"));
         age(&old, 2 * HOUR);
         age(&tasks, 2 * HOUR);

@@ -57,7 +57,8 @@ pub fn scan_large(
     let now = SystemTime::now();
     let mut files = Vec::new();
     let (_, skipped) = walk_files(root, cancel, progress, |path, meta| {
-        if meta.len() < filter.min_bytes {
+        let size = crate::remove::disk_size(&path, meta.len());
+        if size < filter.min_bytes {
             return;
         }
         let modified = meta.modified().ok();
@@ -71,7 +72,7 @@ pub fn scan_large(
             hidden: is_hidden(&path, root),
             kind: kind_of(&path),
             path,
-            size: meta.len(),
+            size,
             modified,
             last_used,
         });
@@ -376,10 +377,12 @@ mod tests {
     const MB: u64 = 1024 * KB;
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-    fn sparse(path: &Path, size: u64) -> File {
+    /// File berisi `size` byte nyata; file sparse sengaja tidak dihitung.
+    fn filled(path: &Path, size: u64) -> File {
+        use std::io::Write;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let file = File::create(path).unwrap();
-        file.set_len(size).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&vec![7; size as usize]).unwrap();
         file
     }
 
@@ -403,13 +406,25 @@ mod tests {
         result.files.iter().map(|f| f.path.as_path()).collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sparse_file_is_not_large() {
+        let dir = tempfile::tempdir().unwrap();
+        File::create(dir.path().join("vm.img"))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let found = scan(dir.path(), None);
+        assert!(found.files.is_empty(), "{:?}", found.files);
+    }
+
     #[test]
     fn finds_and_sorts_large() {
         let dir = tempfile::tempdir().unwrap();
         let (one, two) = (dir.path().join("a.bin"), dir.path().join("sub/b.bin"));
-        sparse(&one, MB);
-        sparse(&two, 2 * MB);
-        sparse(&dir.path().join("kecil.bin"), 10 * KB);
+        filled(&one, MB);
+        filled(&two, 2 * MB);
+        filled(&dir.path().join("kecil.bin"), 10 * KB);
 
         let result = scan(dir.path(), None);
         assert_eq!(paths(&result), [two, one]);
@@ -422,16 +437,16 @@ mod tests {
     fn finds_hidden_files() {
         let dir = tempfile::tempdir().unwrap();
         let (in_dir, dotfile) = (dir.path().join(".cache/a"), dir.path().join(".b"));
-        sparse(&in_dir, 2 * MB);
-        sparse(&dotfile, MB);
+        filled(&in_dir, 2 * MB);
+        filled(&dotfile, MB);
         assert_eq!(paths(&scan(dir.path(), None)), [in_dir, dotfile]);
     }
 
     #[test]
     fn marks_hidden_and_kind() {
         let dir = tempfile::tempdir().unwrap();
-        sparse(&dir.path().join(".cache/a.mp4"), 2 * MB);
-        sparse(&dir.path().join("target/b"), MB);
+        filled(&dir.path().join(".cache/a.mp4"), 2 * MB);
+        filled(&dir.path().join("target/b"), MB);
         let files = scan(dir.path(), None).files;
         let marks: Vec<_> = files.iter().map(|f| (f.hidden, f.kind)).collect();
         assert_eq!(
@@ -445,7 +460,7 @@ mod tests {
     fn does_not_follow_symlinks() {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("besar.bin");
-        sparse(&target, 2 * MB);
+        filled(&target, 2 * MB);
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("file")).unwrap();
@@ -462,9 +477,9 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let locked = dir.path().join("a-terkunci");
-        sparse(&locked.join("x.bin"), 2 * MB);
+        filled(&locked.join("x.bin"), 2 * MB);
         let readable = dir.path().join("b.bin");
-        sparse(&readable, 2 * MB);
+        filled(&readable, 2 * MB);
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let result = scan(dir.path(), None);
@@ -485,8 +500,8 @@ mod tests {
     fn older_than_filters_recent() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("lama.bin");
-        set_age(&sparse(&old, 2 * MB), 200, 200);
-        sparse(&dir.path().join("baru.bin"), 2 * MB);
+        set_age(&filled(&old, 2 * MB), 200, 200);
+        filled(&dir.path().join("baru.bin"), 2 * MB);
 
         assert_eq!(paths(&scan(dir.path(), Some(180))), [old]);
         assert_eq!(scan(dir.path(), None).files.len(), 2);
@@ -496,8 +511,8 @@ mod tests {
     #[test]
     fn last_used_is_latest_of_modified_and_accessed() {
         let dir = tempfile::tempdir().unwrap();
-        set_age(&sparse(&dir.path().join("dibaca"), 2 * MB), 200, 10);
-        set_age(&sparse(&dir.path().join("diubah"), 2 * MB), 10, 200);
+        set_age(&filled(&dir.path().join("dibaca"), 2 * MB), 200, 10);
+        set_age(&filled(&dir.path().join("diubah"), 2 * MB), 10, 200);
 
         assert!(scan(dir.path(), Some(180)).files.is_empty());
         for file in scan(dir.path(), None).files {
@@ -509,7 +524,7 @@ mod tests {
     #[test]
     fn cancel_stops_early() {
         let dir = tempfile::tempdir().unwrap();
-        sparse(&dir.path().join("a.bin"), 2 * MB);
+        filled(&dir.path().join("a.bin"), 2 * MB);
         let filter = ScanFilter {
             min_bytes: MB,
             older_than_days: None,
@@ -542,9 +557,9 @@ mod tests {
     fn openers_sees_own_open_file() {
         let dir = tempfile::tempdir().unwrap();
         let (open, closed) = (dir.path().join("é buka.bin"), dir.path().join("tutup.bin"));
-        let _first = sparse(&open, KB);
+        let _first = filled(&open, KB);
         let _second = File::open(&open).unwrap();
-        drop(sparse(&closed, KB));
+        drop(filled(&closed, KB));
 
         let found = openers(&[closed.clone(), open.clone(), dir.path().join("tidak-ada")]);
         // Yang tidak ada tidak pernah dianggap sudah diperiksa.

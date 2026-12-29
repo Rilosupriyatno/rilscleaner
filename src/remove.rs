@@ -301,6 +301,24 @@ pub fn path_size(p: &Path) -> u64 {
 }
 
 /// [`path_size`] beserta waktu ubah terbaru di antara `p` dan semua isinya.
+/// Ruang yang benar-benar dipakai file di disk. File *sparse* (mis. image VM
+/// atau file uji yang dibuat dengan `truncate`) bisa jauh lebih kecil dari
+/// panjangnya, dan menghapusnya hanya membebaskan sebesar ini.
+///
+/// `len` adalah panjang file di `path`; file kecil tidak diperiksa ulang.
+pub(crate) fn disk_size(path: &Path, len: u64) -> u64 {
+    #[cfg(unix)]
+    if len >= 1 << 20 {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            return len.min(meta.blocks().saturating_mul(512));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    len
+}
+
 pub(crate) fn size_and_newest_change(p: &Path) -> (u64, Option<SystemTime>) {
     let mut size = 0;
     let mut newest = None;
@@ -314,7 +332,7 @@ pub(crate) fn size_and_newest_change(p: &Path) -> (u64, Option<SystemTime>) {
             continue;
         };
         if meta.is_file() {
-            size += meta.len();
+            size += disk_size(entry.path(), meta.len());
         }
         newest = newest.max(meta.modified().ok());
     }
@@ -998,5 +1016,15 @@ mod tests {
         let canceled = "User canceled. (-128)";
         let data = PathBuf::from(format!("{root}/com.foo.Bar"));
         assert_eq!(elevated_reason(&data, canceled), "izin admin dibatalkan");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_file_counts_only_its_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("kosong.img")).unwrap();
+        file.set_len(1 << 30).unwrap();
+        let (size, _) = size_and_newest_change(dir.path());
+        assert!(size < 1 << 20, "{size}");
     }
 }

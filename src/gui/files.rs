@@ -1823,7 +1823,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let big = root.join(format!("rilsdummy-{}-big.bin", std::process::id()));
         let file = std::fs::File::create(&big).unwrap();
-        file.set_len(600 * MB).unwrap();
+        std::io::Write::write_all(&mut &file, &vec![7; (600 * MB) as usize]).unwrap();
         drop(file);
         let tail = watch(Command::new("/usr/bin/tail").arg("-f").arg(&big));
 
