@@ -8,9 +8,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const MAX_BYTES: u64 = 1024 * 1024;
+const REMOVED_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const APP_REMOVED: &str = "app-removed";
 static WRITING: Mutex<()> = Mutex::new(());
 
@@ -122,7 +123,8 @@ pub(crate) fn record_uninstaller(app: &str, result: &anyhow::Result<bool>) {
     record(&[line(&time, "uninstaller", app, result, &reason)]);
 }
 
-/// Catat aplikasi yang sudah tidak ada lagi setelah dicopot; dibaca lagi oleh
+/// Catat aplikasi yang lokasinya dihapus RilsCleaner atau uninstaller resminya
+/// yang dijalankan RilsCleaner; dibaca lagi oleh
 /// [`removed_apps`].
 pub(crate) fn record_app_removed(app: &InstalledApp) {
     record(&[removed_line(&timestamp(SystemTime::now()), app)]);
@@ -133,23 +135,34 @@ fn removed_line(time: &str, app: &InstalledApp) -> String {
     line(time, APP_REMOVED, &app.name, "ok", id)
 }
 
-/// Aplikasi yang tercatat sudah dicopot lewat RilsCleaner.
+/// Aplikasi yang tercatat dicopot lewat RilsCleaner dalam 90 hari terakhir;
+/// setelah itu bisa saja sudah dipasang lagi dengan cara lain.
 pub fn removed_apps() -> Vec<InstalledApp> {
     let Some(path) = log_path() else {
         return Vec::new();
     };
+    let now = SystemTime::now();
+    let since = timestamp(now - REMOVED_TTL);
+    let now = timestamp(now);
     [path.with_extension("log.1"), path]
         .iter()
         .filter_map(|path| fs::read(path).ok())
-        .flat_map(|text| removed_in(&String::from_utf8_lossy(&text)))
+        .flat_map(|text| removed_in(&String::from_utf8_lossy(&text), &since, &now))
         .collect()
 }
 
 /// Selain baris khususnya, bundle `.app` yang berhasil dihapus juga dihitung.
-fn removed_in(log: &str) -> Vec<InstalledApp> {
+/// Hanya baris yang tanggalnya di antara `since` dan `now`.
+fn removed_in(log: &str, since: &str, now: &str) -> Vec<InstalledApp> {
+    const DATE: usize = "2026-01-01".len();
+    let (since, now) = (since.get(..DATE), now.get(..DATE));
     log.lines()
         .filter_map(|line| {
-            let mut columns = line.split('\t').skip(1);
+            let mut columns = line.split('\t');
+            let date = columns.next()?.get(..DATE);
+            if date.is_none() || date < since || date > now {
+                return None;
+            }
             let (action, target) = (columns.next()?, columns.next()?);
             if columns.next()? != "ok" {
                 return None;
@@ -227,9 +240,17 @@ mod tests {
             id: Some("com.contoh.foozle".into()),
             ..Default::default()
         };
+        let old = InstalledApp {
+            name: "Lama".into(),
+            ..Default::default()
+        };
+        const T: &str = "2026-12-01T10:00:00+07:00";
         let log = [
-            removed_line("T", &app),
-            line("T", "trash", "/Applications/Bar Baz.app", "ok", ""),
+            removed_line(T, &app),
+            removed_line("2026-08-31T10:00:00+07:00", &old),
+            removed_line("2027-01-01T10:00:00+07:00", &old),
+            removed_line("T", &old),
+            line(T, "trash", "/Applications/Bar Baz.app", "ok", ""),
             line(
                 "T",
                 "trash",
@@ -237,11 +258,11 @@ mod tests {
                 "failed",
                 "izin ditolak",
             ),
-            line("T", "trash", "/x/Qux.txt", "ok", ""),
-            line("T", "kill", "7 Quux.app", "ok", ""),
+            line(T, "trash", "/x/Qux.txt", "ok", ""),
+            line(T, "kill", "7 Quux.app", "ok", ""),
             "rusak".into(),
         ];
-        let found: Vec<_> = removed_in(&log.join("\n"))
+        let found: Vec<_> = removed_in(&log.join("\n"), "2026-09-01T00", "2026-12-29T00")
             .into_iter()
             .map(|a| (a.name, a.id))
             .collect();

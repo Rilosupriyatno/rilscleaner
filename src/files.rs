@@ -130,9 +130,9 @@ fn is_older_than(last_used: Option<SystemTime>, now: SystemTime, days: u32) -> b
         .is_some_and(|age| age >= limit)
 }
 
-/// Proses (PID, nama) yang sedang membuka tiap file. File tanpa pembuka tidak
-/// ikut. Tanpa hak admin, proses milik user lain bisa tidak terlihat, jadi
-/// hasil kosong bukan jaminan file tidak dipakai.
+/// Proses (PID, nama) yang sedang membuka tiap file. Hanya file yang berhasil
+/// diperiksa yang ada di hasilnya; daftar kosong berarti tidak ada pembuka yang
+/// terlihat, bukan jaminan file tidak dipakai.
 pub fn openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
     let mut found = find_openers(paths);
     for processes in found.values_mut() {
@@ -146,9 +146,31 @@ pub fn openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
 /// penulisan nama yang berisi huruf non-ASCII.
 #[cfg(target_os = "macos")]
 fn find_openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
-    use std::os::unix::fs::MetadataExt;
-    const TIMEOUT: Duration = Duration::from_secs(10);
+    lsof_openers("/usr/sbin/lsof", Duration::from_secs(10), paths)
+}
 
+/// Status keluar lsof tidak membedakan "tidak ada yang membuka" dari gagal,
+/// jadi tiap panggilan ikut menanyakan file yang pasti sedang dibuka proses ini.
+/// Tanpa jawaban itu, seluruh kelompoknya dianggap tidak diperiksa.
+#[cfg(target_os = "macos")]
+fn lsof_openers(
+    lsof: &str,
+    timeout: Duration,
+    paths: &[PathBuf],
+) -> HashMap<PathBuf, Vec<(u32, String)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut found: HashMap<PathBuf, Vec<(u32, String)>> = HashMap::new();
+    let Ok(witness) = std::env::current_exe() else {
+        return found;
+    };
+    let (Some(witness_name), Ok(witness_file)) = (witness.to_str(), std::fs::File::open(&witness))
+    else {
+        return found;
+    };
+    let Ok(witness_id) = witness_file.metadata().map(|m| (m.dev(), m.ino())) else {
+        return found;
+    };
     let mut by_id: HashMap<(u64, u64), Vec<&PathBuf>> = HashMap::new();
     let mut names = Vec::new();
     for path in paths {
@@ -157,20 +179,31 @@ fn find_openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
                 .entry((meta.dev(), meta.ino()))
                 .or_default()
                 .push(path);
-            names.push(name);
+            names.push((name, path));
         }
     }
-    let mut found: HashMap<PathBuf, Vec<(u32, String)>> = HashMap::new();
     for batch in names.chunks(200) {
         let mut args = vec!["-nPw", "+c0", "-FpcDi", "-f", "--"];
-        args.extend(batch);
+        args.push(witness_name);
+        args.extend(batch.iter().map(|(name, _)| *name));
         // lsof keluar dengan status gagal bila salah satu file tidak dibuka
         // siapa pun, padahal keluaran untuk file lain tetap benar.
-        let output = crate::util::output_with_status("/usr/sbin/lsof", &args, TIMEOUT);
+        let output = crate::util::output_with_status(lsof, &args, timeout);
         let Some((_, output)) = output else {
             continue;
         };
-        for (id, pid, name) in parse_lsof(&output) {
+        let open = parse_lsof(&output);
+        let me = std::process::id();
+        if !open
+            .iter()
+            .any(|(id, pid, _)| *id == witness_id && *pid == me)
+        {
+            continue;
+        }
+        for (_, path) in batch {
+            found.entry(path.to_path_buf()).or_default();
+        }
+        for (id, pid, name) in open {
             for path in by_id.get(&id).into_iter().flatten() {
                 let processes = found.entry(path.to_path_buf()).or_default();
                 processes.push((pid, name.clone()));
@@ -219,12 +252,23 @@ fn find_openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
     if by_real_path.is_empty() {
         return found;
     }
-    for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    // Satu saja proses yang isinya tidak terbaca bisa jadi pembukanya.
+    let mut complete = true;
+    for process in processes.flatten() {
         let Some(pid) = process.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        let fds = std::fs::read_dir(process.path().join("fd"));
-        for fd in fds.into_iter().flatten().flatten() {
+        let fds = match std::fs::read_dir(process.path().join("fd")) {
+            Ok(fds) => fds,
+            Err(e) => {
+                complete &= process_ended(&e);
+                continue;
+            }
+        };
+        for fd in fds.flatten() {
             let Ok(target) = std::fs::read_link(fd.path()) else {
                 continue;
             };
@@ -236,7 +280,18 @@ fn find_openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
             }
         }
     }
+    if complete {
+        for path in by_real_path.values().flatten() {
+            found.entry(path.to_path_buf()).or_default();
+        }
+    }
     found
+}
+
+/// Proses yang berakhir selagi dibaca tidak membuka apa pun lagi.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn process_ended(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Restart Manager hanya memberi daftar per sesi, bukan per file, jadi tiap
@@ -246,7 +301,6 @@ fn find_openers(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<(u32, String)>> {
     paths
         .iter()
         .filter_map(|path| Some((path.clone(), restart_manager_users(path)?)))
-        .filter(|(_, processes)| !processes.is_empty())
         .collect()
 }
 
@@ -492,11 +546,42 @@ mod tests {
         let _second = File::open(&open).unwrap();
         drop(sparse(&closed, KB));
 
-        let found = openers(&[closed, open.clone(), dir.path().join("tidak-ada")]);
-        assert_eq!(found.keys().collect::<Vec<_>>(), [&open]);
+        let found = openers(&[closed.clone(), open.clone(), dir.path().join("tidak-ada")]);
+        // Yang tidak ada tidak pernah dianggap sudah diperiksa.
+        assert!(found.keys().all(|path| [&open, &closed].contains(&path)));
+        assert!(found.get(&closed).is_none_or(Vec::is_empty));
         let pids: Vec<u32> = found[&open].iter().map(|(pid, _)| *pid).collect();
         assert_eq!(pids, [std::process::id()]);
         assert!(!found[&open][0].1.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_or_hung_lsof_checks_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "x").unwrap();
+        let hung = dir.path().join("lsof");
+        std::fs::write(&hung, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let check = |lsof: &str, limit| {
+            lsof_openers(
+                lsof,
+                Duration::from_millis(limit),
+                std::slice::from_ref(&file),
+            )
+        };
+        for lsof in [
+            "/tidak/ada",
+            "/usr/bin/false",
+            "/usr/bin/true",
+            hung.to_str().unwrap(),
+        ] {
+            assert!(check(lsof, 300).is_empty(), "{lsof}");
+        }
+        // Berhasil, tanpa pembuka.
+        assert_eq!(check("/usr/sbin/lsof", 10_000)[&file], []);
     }
 
     #[test]

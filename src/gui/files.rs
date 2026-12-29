@@ -94,8 +94,11 @@ struct Item {
     /// Nomor kelompok; selalu 0 di mode tanpa kelompok.
     group: usize,
     checked: bool,
-    /// Salinan duplikat yang paling lama.
+    /// Salinan duplikat yang disarankan untuk disisakan.
     original: bool,
+    /// Layak menjadi satu-satunya salinan yang tersisa.
+    lasting: bool,
+    copy: Copy,
     modified: Option<SystemTime>,
     /// `None` bila belum diperiksa.
     users: Option<Vec<(u32, String)>>,
@@ -115,6 +118,8 @@ impl Item {
             group: 0,
             checked: false,
             original: false,
+            lasting: false,
+            copy: Copy::No,
             modified: None,
             users: None,
             artifact: None,
@@ -249,26 +254,58 @@ impl Page {
         }
     }
 
-    /// Nilai tiap file; hanya `checked` file pertama yang pemakainya diperiksa.
-    /// Duplikat yang aman langsung dicentang. Menyentuh disk, jadi hanya di
+    /// Untuk tiap kelompok duplikat: masih ada salinan layak yang tidak dipilih.
+    fn kept_copies(&self) -> Vec<bool> {
+        let mut kept = vec![false; self.dupes.len()];
+        for item in &self.items {
+            if let Some(kept) = kept.get_mut(item.group) {
+                *kept |= item.lasting && !(item.checked && self.shows(item));
+            }
+        }
+        kept
+    }
+
+    /// Nilai tiap file. Yang tidak ada di `openers` belum diperiksa. Duplikat yang aman langsung dicentang. Menyentuh disk, jadi hanya di
     /// thread latar.
-    fn judge(&mut self, openers: &Openers, checked: usize, home: Option<&Path>) {
+    fn judge(&mut self, openers: &Openers, home: Option<&Path>) {
         let now = SystemTime::now();
         let dupes = !self.dupes.is_empty();
-        for (i, item) in self.items.iter_mut().enumerate() {
-            item.users =
-                (i < checked).then(|| openers.get(&item.path).cloned().unwrap_or_default());
+        // Yang disisakan: salinan layak yang tertua, atau yang tertua saja.
+        let mut keep: Vec<Option<usize>> = vec![None; self.dupes.len()];
+        if dupes {
+            for (i, item) in self.items.iter_mut().enumerate() {
+                item.lasting = verdict::is_lasting_copy(&item.path, home);
+                item.original = false;
+                if item.lasting && keep[item.group].is_none() {
+                    keep[item.group] = Some(i);
+                }
+            }
+        }
+        let kept: Vec<bool> = keep.iter().map(Option::is_some).collect();
+        for (i, item) in self.items.iter().enumerate() {
+            if let Some(keep) = keep.get_mut(item.group) {
+                keep.get_or_insert(i);
+            }
+        }
+        for i in keep.into_iter().flatten() {
+            self.items[i].original = true;
+        }
+        for item in &mut self.items {
+            item.users = openers.get(&item.path).cloned();
+            item.copy = match (dupes, item.original) {
+                (false, _) => Copy::No,
+                (true, true) => Copy::Original,
+                (true, false) => Copy::Duplicate {
+                    kept: kept[item.group],
+                },
+            };
             let facts = FileFacts {
                 path: &item.path,
                 kind: item.kind.unwrap_or(FileKind::Other),
                 modified: item.modified,
                 users: item.users.as_deref(),
                 protected: is_protected_path(&item.path),
-                copy: match (dupes, item.original) {
-                    (false, _) => Copy::No,
-                    (true, true) => Copy::Original,
-                    (true, false) => Copy::Duplicate,
-                },
+                copy: item.copy,
             };
             item.verdict = verdict::file(&facts, home, now);
             item.checked = dupes && item.verdict.is_safe();
@@ -279,11 +316,10 @@ impl Page {
 fn dupe_page(dupes: Vec<DupeGroup>, root: &Path) -> Page {
     let mut items = Vec::new();
     for (group, dupe) in dupes.iter().enumerate() {
-        for (i, path) in dupe.files.iter().enumerate() {
+        for path in &dupe.files {
             let mut item = Item::file(path.clone(), dupe.size, root);
             item.time = stamp(path).and_then(|(_, modified)| modified);
             item.group = group;
-            item.original = i == 0;
             item.modified = item.time;
             items.push(item);
         }
@@ -337,6 +373,8 @@ fn artifact_page(arts: Vec<Artifact>, home: Option<&Path>) -> Page {
                 // Cache global dipakai semua proyek, jadi user memilihnya sendiri.
                 checked: verdict.is_safe() && art.kind != ArtifactKind::GlobalCache,
                 original: false,
+                lasting: false,
+                copy: Copy::No,
                 users: Some(art.users.clone()),
                 artifact: Some(art),
                 verdict,
@@ -384,6 +422,8 @@ fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
             group: 0,
             checked: false,
             original: false,
+            lasting: false,
+            copy: Copy::No,
             users: None,
             artifact: None,
             verdict: Verdict::default(),
@@ -427,7 +467,7 @@ fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
     if request.mode.lists_files() {
         let paths = page.items.iter().take(MAX_OPENER_CHECKS);
         let paths: Vec<PathBuf> = paths.map(|item| item.path.clone()).collect();
-        page.judge(&openers(&paths), MAX_OPENER_CHECKS, home.as_deref());
+        page.judge(&openers(&paths), home.as_deref());
     }
     page.scanned = true;
     page.stopped = cancel.load(Ordering::Relaxed);
@@ -491,10 +531,8 @@ fn newly_unsafe(chosen: &[Artifact], now: &[Artifact]) -> Vec<(PathBuf, String)>
 }
 
 fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
-    let rejected = newly_unsafe(
-        &arts,
-        &recheck(mode, &arts, &HashSet::new(), &agent_leftovers),
-    );
+    let fresh = recheck(mode, &arts, &HashSet::new(), &agent_leftovers);
+    let rejected = newly_unsafe(&arts, &fresh);
     let skipped: HashSet<&PathBuf> = rejected.iter().map(|(path, _)| path).collect();
     arts.retain(|a| !skipped.contains(&a.path));
     if arts.is_empty() {
@@ -516,10 +554,14 @@ fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
         );
     }
     let (home, now) = (dirs::home_dir(), SystemTime::now());
-    let items = arts.iter().map(|art| Doomed {
-        path: art.path.clone(),
-        size: art.size,
-        verdict: verdict::artifact(art, home.as_deref(), now),
+    let items = arts.iter().map(|art| {
+        // Pemakai dan waktu ubahnya bisa berbeda dari saat dipindai.
+        let latest = fresh.iter().find(|f| f.path == art.path).unwrap_or(art);
+        Doomed {
+            path: art.path.clone(),
+            size: art.size,
+            verdict: verdict::artifact(latest, home.as_deref(), now),
+        }
     });
     Step::Ask(ask_delete(Deletion {
         title: format!("Hapus {} artefak?", arts.len()),
@@ -556,29 +598,32 @@ struct Chosen {
     size: u64,
     stamp: Option<Stamp>,
     group: usize,
-    /// `None` untuk file yang tidak berasal dari daftar.
-    verdict: Option<Verdict>,
+    copy: Copy,
 }
 
-/// Penilaian terakhir sebelum dialog, dengan pemakai yang terlihat sekarang.
-fn doomed(chosen: Chosen, found: &Openers) -> Doomed {
-    let users = found.get(&chosen.path).map_or(&[][..], Vec::as_slice);
-    let mut verdict = chosen.verdict.unwrap_or_else(|| {
-        let facts = FileFacts {
-            path: &chosen.path,
-            kind: kind_of(&chosen.path),
-            modified: stamp(&chosen.path).and_then(|(_, modified)| modified),
-            users: Some(users),
-            protected: is_protected_path(&chosen.path),
-            copy: Copy::No,
-        };
-        verdict::file(&facts, dirs::home_dir().as_deref(), SystemTime::now())
-    });
-    verdict.now_used_by(users);
+/// Untuk tiap kelompok: salinan layak yang tidak dipilih dan masih ada.
+fn kept_copies(dupes: &[DupeGroup], chosen: &[PathBuf], home: Option<&Path>) -> Vec<bool> {
+    let chosen: HashSet<&PathBuf> = chosen.iter().collect();
+    let kept = |path: &PathBuf| {
+        !chosen.contains(path) && verdict::is_lasting_copy(path, home) && stamp(path).is_some()
+    };
+    dupes.iter().map(|d| d.files.iter().any(kept)).collect()
+}
+
+/// Penilaian terakhir sebelum dialog, dengan keadaan dan pemakai sekarang.
+fn doomed(chosen: Chosen, found: &Openers, home: Option<&Path>) -> Doomed {
+    let facts = FileFacts {
+        path: &chosen.path,
+        kind: kind_of(&chosen.path),
+        modified: stamp(&chosen.path).and_then(|(_, modified)| modified),
+        users: found.get(&chosen.path).map(Vec::as_slice),
+        protected: is_protected_path(&chosen.path),
+        copy: chosen.copy,
+    };
     Doomed {
+        verdict: verdict::file(&facts, home, SystemTime::now()),
         path: chosen.path,
         size: chosen.size,
-        verdict,
     }
 }
 
@@ -615,6 +660,16 @@ fn prepare_files(chosen: Vec<Chosen>, dupes: Vec<DupeGroup>) -> Step {
     }
     let asked_at = unix_now();
     let found = openers(&paths);
+    let home = dirs::home_dir();
+    let kept = kept_copies(&dupes, &paths, home.as_deref());
+    let judge = |mut chosen: Chosen| {
+        if let Copy::Duplicate { .. } = chosen.copy {
+            chosen.copy = Copy::Duplicate {
+                kept: kept[chosen.group],
+            };
+        }
+        doomed(chosen, &found, home.as_deref())
+    };
     let (kills, untouched) = kills_for(&found, &processes(), asked_at);
     let stamps = chosen
         .iter()
@@ -623,13 +678,13 @@ fn prepare_files(chosen: Vec<Chosen>, dupes: Vec<DupeGroup>) -> Step {
         .collect();
     let mut batches: Vec<Vec<Doomed>> = Vec::new();
     let guard = if dupes.is_empty() {
-        batches.push(chosen.into_iter().map(|c| doomed(c, &found)).collect());
+        batches.push(chosen.into_iter().map(judge).collect());
         unchanged_guard(stamps)
     } else {
         // Per kelompok, supaya isinya dibaca ulang tepat sebelum dihapus.
         batches.resize_with(dupes.len(), Vec::new);
         for c in chosen {
-            batches[c.group].push(doomed(c, &found));
+            batches[c.group].push(judge(c));
         }
         batches.retain(|batch| !batch.is_empty());
         dupe_guard(dupes)
@@ -782,7 +837,7 @@ impl Files {
                     size: stamp.0,
                     stamp: Some(stamp),
                     group: 0,
-                    verdict: None,
+                    copy: Copy::No,
                 })
                 .collect();
             self.flow.start(Busy::new("Menyiapkan…"), move |_| {
@@ -803,7 +858,7 @@ impl Files {
                 size: item.size,
                 stamp: item.stamp,
                 group: item.group,
-                verdict: Some(item.verdict.clone()),
+                copy: item.copy,
             });
             let (chosen, dupes) = (chosen.collect(), page.dupes.clone());
             self.flow.start(busy, move |_| prepare_files(chosen, dupes));
@@ -1099,6 +1154,7 @@ impl Page {
             &artifacts
         };
         let details = self.group_details();
+        let kept = self.kept_copies();
         let indent = if self.groups.is_empty() { 0.0 } else { 20.0 };
         list::table(ui, "Nama", columns, lines.len(), |ui, i, rect| {
             let item = match lines[i] {
@@ -1113,6 +1169,12 @@ impl Page {
                 Line::Item(i) => &mut self.items[i],
             };
             let users = item.users.as_deref();
+            let verdict = match item.copy {
+                Copy::Duplicate { kept: true } if !kept[item.group] => {
+                    item.verdict.without_kept_copy()
+                }
+                _ => item.verdict.clone(),
+            };
             let cells = vec![
                 users_cell(users),
                 (item.kind_label().into(), DIM),
@@ -1129,7 +1191,7 @@ impl Page {
                 indent,
                 tags: tags(item),
                 cells,
-                verdict: &item.verdict,
+                verdict: &verdict,
                 used_by: users_text(users),
             };
             match list::path_row(ui, rect, &row, columns) {
@@ -1208,6 +1270,7 @@ mod tests {
             last_used: None,
             in_use,
             users: Vec::new(),
+            opened_checked: true,
         }
     }
 
@@ -1222,11 +1285,17 @@ mod tests {
             ("b1", "b"),
             ("b2", "b"),
         ] {
-            write(dir.path().join(name), text).unwrap();
+            let path = dir.path().join(name);
+            write(&path, text).unwrap();
+            let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(old).unwrap();
         }
         let groups = find_duplicates(dir.path(), 1, &AtomicBool::new(false), &|_| {});
         let mut page = dupe_page(groups, dir.path());
-        page.judge(&Openers::new(), usize::MAX, Some(Path::new("/home/saya")));
+        let paths = page.items.iter().map(|item| item.path.clone());
+        let openers = paths.map(|path| (path, Vec::new())).collect();
+        page.judge(&openers, Some(dir.path()));
         assert_eq!((page.items.len(), page.groups.len()), (5, 2));
         (dir, page)
     }
@@ -1257,7 +1326,7 @@ mod tests {
             size: i.size,
             stamp: None,
             group: i.group,
-            verdict: None,
+            copy: i.copy,
         });
         let step = prepare_files(chosen.collect(), page.dupes.clone());
         assert!(matches!(step, Step::Blocked(why) if why.contains("Sisakan minimal satu")));
@@ -1436,7 +1505,7 @@ mod tests {
             size: 0,
             stamp: None,
             group: 0,
-            verdict: None,
+            copy: Copy::No,
         };
         let Step::Ask(ask) = prepare_files(vec![chosen], Vec::new()) else {
             panic!("harus bertanya");
@@ -1468,27 +1537,84 @@ mod tests {
         assert!(check("/tmp/tmp.aB3dE6", test, hours(25)));
     }
 
-    #[test]
-    fn copies_in_managed_folders_are_listed_but_not_preselected() {
-        let home = Path::new("/home/saya");
+    /// Satu kelompok, tertua dulu, semuanya sudah diperiksa dan lama tidak diubah.
+    fn old_group(paths: &[&str]) -> Page {
+        let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let openers = files.iter().map(|p| (p.clone(), Vec::new())).collect();
         let dupe = DupeGroup {
             size: 1,
             hash: String::new(),
-            files: vec![
-                "/home/saya/Documents/a.bin".into(),
-                "/home/saya/.config/x/a.bin".into(),
-                "/home/saya/Downloads/a.bin".into(),
-            ],
+            files,
         };
         let mut page = dupe_page(vec![dupe], Path::new("/"));
-        page.judge(&Openers::new(), usize::MAX, Some(home));
-        let checked = |page: &Page| page.items.iter().map(|i| i.checked).collect::<Vec<_>>();
+        for item in &mut page.items {
+            item.modified = Some(SystemTime::UNIX_EPOCH);
+        }
+        page.judge(&openers, Some(Path::new("/home/saya")));
+        page
+    }
+
+    fn checked(page: &Page) -> Vec<bool> {
+        page.items.iter().map(|i| i.checked).collect()
+    }
+
+    #[test]
+    fn copies_in_managed_folders_are_listed_but_not_preselected() {
+        let mut page = old_group(&[
+            "/home/saya/Documents/a.bin",
+            "/home/saya/.config/x/a.bin",
+            "/home/saya/Downloads/a.bin",
+        ]);
         assert_eq!(checked(&page), [false, false, true]);
         page.select_safe();
         assert_eq!(checked(&page), [false, false, true]);
         // Yang pemakainya belum diperiksa tidak pernah dianggap aman.
-        page.judge(&Openers::new(), 2, Some(home));
+        page.judge(&Openers::new(), Some(Path::new("/home/saya")));
         assert_eq!(checked(&page), [false; 3]);
+        page.select_safe();
+        assert_eq!(checked(&page), [false; 3]);
+    }
+
+    #[test]
+    fn the_kept_copy_is_never_in_a_cache() {
+        let cache = "/home/saya/Library/Caches/x/a.bin";
+        let mut page = old_group(&[cache, "/home/saya/Documents/a.bin"]);
+        assert!(page.items[1].original && !page.items[0].original);
+        assert_eq!(checked(&page), [true, false]);
+        assert_eq!(page.kept_copies(), [true]);
+        page.items[1].checked = true;
+        assert_eq!(page.kept_copies(), [false]);
+
+        // Semua salinan di cache: tidak ada yang aman dihapus.
+        let mut page = old_group(&[cache, "/home/saya/.cache/a.bin"]);
+        assert!(page.items[0].original);
+        page.select_safe();
+        assert_eq!(checked(&page), [false, false]);
+    }
+
+    #[test]
+    fn dialog_judges_again_with_the_copies_left_now() {
+        let (dir, page) = dupes();
+        let group = &page.dupes[0];
+        let home = Some(dir.path());
+        let chosen = |i: usize| vec![group.files[i].clone()];
+        assert!(kept_copies(&page.dupes, &chosen(1), home)[0]);
+        assert!(!kept_copies(&page.dupes, &group.files, home)[0]);
+        let item = |copy| Chosen {
+            path: group.files[1].clone(),
+            size: 2,
+            stamp: None,
+            group: 0,
+            copy,
+        };
+        let copy = Copy::Duplicate { kept: true };
+        let checked = Openers::from([(group.files[1].clone(), Vec::new())]);
+        assert!(doomed(item(copy), &checked, home).verdict.is_safe());
+        // lsof gagal: tidak ada yang diperiksa.
+        assert!(!doomed(item(copy), &Openers::new(), home).verdict.is_safe());
+        // Baru diubah sejak dipindai.
+        write(&group.files[1], "aa").unwrap();
+        assert!(!doomed(item(copy), &checked, home).verdict.is_safe());
     }
 
     #[test]
@@ -1501,7 +1627,7 @@ mod tests {
             size: 1,
             stamp: None,
             group: 0,
-            verdict: None,
+            copy: Copy::No,
         };
         let Step::Ask(ask) = prepare_files(vec![chosen], Vec::new()) else {
             panic!("harus bertanya");

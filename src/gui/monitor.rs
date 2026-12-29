@@ -300,6 +300,14 @@ fn keep_order(rows: &mut [usize], procs: &[ProcInfo], previous: &[Key]) {
     rows.sort_by_key(|i| rank.get(&key(&procs[*i])).copied().unwrap_or(usize::MAX));
 }
 
+fn age_text(p: &ProcInfo) -> String {
+    if p.start_time == 0 {
+        "—".into()
+    } else {
+        human_age(p.age_secs)
+    }
+}
+
 fn human_age(secs: u64) -> String {
     let (minutes, hours, days) = (secs / 60, secs / 3600, secs / 86400);
     if days > 0 {
@@ -1122,7 +1130,7 @@ fn row(
         [first, ..] => format!("{first} +{}", p.ports.len() - 1),
     };
     number(port, ports, if muted { main } else { TEAL });
-    number(age, human_age(p.age_secs), faint);
+    number(age, age_text(p), faint);
     paint_labels(ui, label.with_max_y(rect.top() + 24.0), &p.flags);
     let launcher = truncated(&p.launched_by, 11.5, faint, label.width());
     let launcher = ui.painter().layout_job(launcher);
@@ -1501,6 +1509,13 @@ mod tests {
         assert_eq!(confirm.lines[0], "⚠ Hati-hati (1)");
         assert!(confirm.lines[1].contains("induk: zsh (6)"));
         assert!(confirm.lines[2].contains("punya jendela"));
+    }
+
+    #[test]
+    fn unknown_start_time_has_no_age() {
+        let mut p = proc(1, "x", 1);
+        p.start_time = 0;
+        assert_eq!(age_text(&p), "—");
     }
 
     #[test]

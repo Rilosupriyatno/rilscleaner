@@ -2,7 +2,7 @@
 //! terhapus.
 
 use super::flow::{
-    Ask, Busy, Deletion, Doomed, Event, Flow, Kill, Step, Task, ask_delete, processes,
+    Ask, Busy, Deletion, Doomed, Event, Flow, Kill, Step, Task, ask_delete, is_missing, processes,
 };
 use super::list::{self, Check, Hit, Row};
 use super::monitor::{Target, key, truncated};
@@ -41,11 +41,21 @@ struct Leftover {
     /// Alasan dari pengaman inti.
     protected: Option<&'static str>,
     checked: bool,
+    /// Centangnya diubah user; selain itu mengikuti badge-nya.
+    chosen: bool,
 }
 
 impl Leftover {
-    /// `running`: proses aplikasinya masih berjalan.
-    fn verdict(&self, running: bool) -> Verdict {
+    /// Hanya yang aman yang tercentang sendiri, juga setelah aplikasinya mulai
+    /// atau berhenti berjalan.
+    fn follow_badge(&mut self, running: Option<bool>) {
+        if !self.chosen {
+            self.checked = self.verdict(running).is_safe();
+        }
+    }
+
+    /// `running`: proses aplikasinya masih berjalan, bila diketahui.
+    fn verdict(&self, running: Option<bool>) -> Verdict {
         verdict::leftover(&self.path, self.claimed, running, self.protected)
     }
 }
@@ -77,6 +87,28 @@ struct Orphan {
 }
 
 impl Orphan {
+    fn find(
+        leftover: OrphanLeftover,
+        apps: &[InstalledApp],
+        removed: &[InstalledApp],
+        procs: &[ProcInfo],
+    ) -> Self {
+        let name = leftover.path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy();
+        let confirmed = removed.iter().any(|app| is_leftover_of(app, &name));
+        let users = orphan_processes(&leftover.path, apps, procs);
+        Orphan::new(leftover, confirmed, users)
+    }
+
+    /// Ukur isinya, lalu nilai dengan waktu ubah terbarunya. Lambat.
+    fn measure(&mut self) {
+        let (size, newest) = size_and_newest_change(&self.leftover.path);
+        self.leftover.size = size;
+        self.leftover.modified = newest.max(self.leftover.modified);
+        self.sized = true;
+        self.judge();
+    }
+
     fn new(leftover: OrphanLeftover, confirmed: bool, users: Vec<(u32, String)>) -> Self {
         let mut orphan = Orphan {
             protected: is_protected_path(&leftover.path),
@@ -150,6 +182,17 @@ fn deletable(app: &InstalledApp, apps: &[InstalledApp], leftovers: &[PathBuf]) -
     paths
 }
 
+/// Lokasinya diketahui pasti, bukan tebakan.
+fn has_own_location(app: &InstalledApp) -> bool {
+    !app.location_derived && !app.location.as_os_str().is_empty()
+}
+
+/// Bukti untuk Sisa Yatim: RilsCleaner sendiri yang menghapus aplikasinya, bukan
+/// sekadar sudah tidak ada.
+fn removed_by_us(app: &InstalledApp, removed: &[PathBuf]) -> bool {
+    has_own_location(app) && removed.contains(&app.location)
+}
+
 fn location_claimed(app: &InstalledApp, apps: &[InstalledApp]) -> bool {
     !app.location.as_os_str().is_empty() && is_claimed_by_other(app, apps, &app.location)
 }
@@ -218,8 +261,12 @@ fn begin(app: InstalledApp, apps: Arc<Vec<InstalledApp>>, leftovers: Vec<PathBuf
         },
         next: Box::new(move |_, stop_waiting| {
             // Sebagian uninstaller sudah "selesai" padahal jendelanya masih ada.
+            let existed = has_own_location(&app) && !is_missing(&app.location);
             let result = run_uninstaller(&app, stop_waiting);
             crate::activity::record_uninstaller(&app.name, &result);
+            if result.is_ok() && existed && is_missing(&app.location) {
+                crate::activity::record_app_removed(&app);
+            }
             let note = match result {
                 Ok(false) => "Lanjutkan hanya bila jendela uninstaller sudah selesai.".into(),
                 Ok(true) => "Uninstaller selesai. Mulai ulang Windows untuk menuntaskannya.".into(),
@@ -256,7 +303,7 @@ fn ask_remaining(
         if is_location(path) {
             verdict::installed_app(running)
         } else {
-            verdict::leftover(path, false, running, is_protected_path(path))
+            verdict::leftover(path, false, Some(running), is_protected_path(path))
         }
     };
     let doomed = paths.into_iter().map(|path| {
@@ -367,8 +414,38 @@ fn doom((path, verdict): (PathBuf, Verdict)) -> Doomed {
     }
 }
 
-fn ask_orphans(chosen: Vec<(PathBuf, Verdict)>) -> Step {
-    let unsure = chosen.iter().any(|(_, verdict)| !verdict.is_safe());
+/// Dinilai ulang: aplikasinya bisa mulai berjalan, atau isinya berubah, sejak
+/// daftarnya dibuat.
+fn ask_orphans(paths: Vec<PathBuf>) -> Step {
+    let removed = crate::activity::removed_apps();
+    ask_judged_orphans(judge_orphans(paths, &list_apps(), &removed, &processes()))
+}
+
+fn judge_orphans(
+    paths: Vec<PathBuf>,
+    apps: &[InstalledApp],
+    removed: &[InstalledApp],
+    procs: &[ProcInfo],
+) -> Vec<Doomed> {
+    let judge = |path: PathBuf| {
+        let leftover = OrphanLeftover {
+            path,
+            size: 0,
+            modified: None,
+        };
+        let mut orphan = Orphan::find(leftover, apps, removed, procs);
+        orphan.measure();
+        Doomed {
+            path: orphan.leftover.path,
+            size: orphan.leftover.size,
+            verdict: orphan.verdict,
+        }
+    };
+    paths.into_iter().map(judge).collect()
+}
+
+fn ask_judged_orphans(chosen: Vec<Doomed>) -> Step {
+    let unsure = chosen.iter().any(|item| !item.verdict.is_safe());
     let note = if unsure {
         format!(
             "Sebagian hanya perkiraan dan mungkin masih dipakai program lain. Biarkan lewat \
@@ -380,7 +457,7 @@ fn ask_orphans(chosen: Vec<(PathBuf, Verdict)>) -> Step {
     Step::Ask(ask_delete(Deletion {
         title: format!("Hapus {} sisa yatim?", chosen.len()),
         note,
-        batches: vec![chosen.into_iter().map(doom).collect()],
+        batches: vec![chosen],
         kills: Vec::new(),
         untouched: Vec::new(),
         permanent: false,
@@ -453,7 +530,8 @@ impl Uninstaller {
                         size: None,
                         claimed,
                         protected: is_protected_path(path),
-                        checked: !claimed,
+                        checked: false,
+                        chosen: false,
                     }
                 })
                 .collect();
@@ -485,13 +563,9 @@ impl Uninstaller {
         let task = Task::spawn(&self.ctx, move |feed| {
             let found = find_orphan_leftovers(&apps, &leftover_roots());
             let (removed, procs) = (crate::activity::removed_apps(), processes());
-            let rows = found.iter().map(|orphan| {
-                let name = orphan.path.file_name().unwrap_or_default();
-                let name = name.to_string_lossy();
-                let confirmed = removed.iter().any(|app| is_leftover_of(app, &name));
-                let users = orphan_processes(&orphan.path, &apps, &procs);
-                Orphan::new(orphan.clone(), confirmed, users)
-            });
+            let rows = found
+                .iter()
+                .map(|orphan| Orphan::find(orphan.clone(), &apps, &removed, &procs));
             if !feed.send(OrphanMessage::Found(rows.collect())) {
                 return;
             }
@@ -534,6 +608,11 @@ impl Uninstaller {
             }
             Some(Event::Blocked(why)) => vec![Toast::new(ToastKind::Error, why)],
             Some(Event::Done(outcome)) => {
+                if let Panel::App(detail) = &self.panel
+                    && removed_by_us(&detail.app, &outcome.report.removed)
+                {
+                    crate::activity::record_app_removed(&detail.app);
+                }
                 self.after_delete(&outcome.gone());
                 outcome.toasts()
             }
@@ -550,15 +629,8 @@ impl Uninstaller {
             }
             Panel::App(detail) => {
                 let app = detail.app;
-                match app.location.symlink_metadata() {
-                    Ok(_) => self.open_app(app),
-                    // Bukti untuk Sisa Yatim bahwa aplikasinya memang dicopot.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if !app.location_derived && !app.location.as_os_str().is_empty() {
-                            crate::activity::record_app_removed(&app);
-                        }
-                    }
-                    Err(_) => {}
+                if app.location.symlink_metadata().is_ok() {
+                    self.open_app(app);
                 }
                 self.load();
             }
@@ -790,8 +862,12 @@ impl Detail {
         let (mut running, helpers) = running_processes(app, apps, self.location_claimed, procs);
         running.extend(helpers);
         dim(ui, process_summary(&running));
-        let running = !running.is_empty();
-        let used_by = if running {
+        // Sebelum daftar proses terbaca, belum tentu aplikasinya berhenti.
+        let running = (!procs.is_empty()).then_some(!running.is_empty());
+        for leftover in self.leftovers.iter_mut().flatten() {
+            leftover.follow_badge(running);
+        }
+        let used_by = if running == Some(true) {
             format!("{} (sedang berjalan)", app.name)
         } else {
             app.name.clone()
@@ -804,7 +880,10 @@ impl Detail {
             clicked = danger_button(ui, ready, "Hapus Paksa".into());
             if let Some(select) = select_buttons(ui) {
                 for leftover in self.leftovers.iter_mut().flatten() {
-                    leftover.checked = select && leftover.verdict(running).is_safe();
+                    // "Pilih semua yang aman" kembali mengikuti badge-nya.
+                    leftover.chosen = !select;
+                    leftover.checked = false;
+                    leftover.follow_badge(running);
                 }
             }
             let rows = self.leftovers.as_deref().unwrap_or_default();
@@ -858,7 +937,10 @@ impl Detail {
                 },
             };
             match list::path_row(ui, rect, &row, &columns) {
-                Some(Hit::Toggle) => leftover.checked = !leftover.checked,
+                Some(Hit::Toggle) => {
+                    leftover.checked = !leftover.checked;
+                    leftover.chosen = true;
+                }
                 Some(Hit::Reveal) => reveal(&leftover.path),
                 None => {}
             }
@@ -911,10 +993,10 @@ impl Orphans {
         }
     }
 
-    fn checked(&self) -> Vec<(PathBuf, Verdict)> {
+    fn checked(&self) -> Vec<PathBuf> {
         let rows = self.rows.iter().flatten();
         rows.filter(|r| r.checked && !r.verdict.is_blocked())
-            .map(|r| (r.leftover.path.clone(), r.verdict.clone()))
+            .map(|r| r.leftover.path.clone())
             .collect()
     }
 
@@ -1163,6 +1245,7 @@ mod tests {
             protected: None,
             // Walau tercentang, yang terkunci tetap tidak ikut.
             checked: true,
+            chosen: true,
         };
         let draw = |tab: &mut Uninstaller| {
             for _ in 0..3 {
@@ -1240,6 +1323,7 @@ mod tests {
             claimed,
             protected,
             checked: true,
+            chosen: false,
         };
         let mut detail = Detail {
             app: app("Foozle", "com.contoh.foozle", Path::new("/x/Foozle.app")),
@@ -1252,6 +1336,30 @@ mod tests {
             ]),
             task: Task::spawn(&ctx, |_| {}),
         };
+        let other = [ProcInfo {
+            pid: 77,
+            name: "lain".into(),
+            ..Default::default()
+        }];
+        let running = [ProcInfo {
+            exe: Some("/x/Foozle.app/Contents/MacOS/x".into()),
+            ..other[0].clone()
+        }];
+        // Bawaan: hanya yang aman, dan mengikuti keadaan aplikasinya.
+        let mut ticks = |procs: &[ProcInfo]| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    detail.show(ui, procs, &[]);
+                });
+            });
+            let rows = detail.leftovers.iter().flatten();
+            rows.map(|l| l.checked).collect::<Vec<_>>()
+        };
+        assert_eq!(ticks(&[]), [false; 4], "proses belum terbaca");
+        assert_eq!(ticks(&other), [true, false, false, false]);
+        assert_eq!(ticks(&running), [false; 4]);
+        assert_eq!(ticks(&other), [true, false, false, false]);
+
         let mut click = |text: &str| {
             let mut run = |events| {
                 let input = egui::RawInput {
@@ -1260,7 +1368,7 @@ mod tests {
                 };
                 ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        detail.show(ui, &[], &[]);
+                        detail.show(ui, &other, &[]);
                     });
                 })
             };
@@ -1280,6 +1388,47 @@ mod tests {
         };
         assert_eq!(click(SELECT_SAFE), [true, false, false, false]);
         assert_eq!(click(CLEAR), [false; 4]);
+    }
+
+    #[test]
+    fn orphans_are_judged_again_before_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("com.contoh.foozle");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("data");
+        std::fs::write(&file, "isi").unwrap();
+        let removed = [app("Foozle", "com.contoh.foozle", Path::new(""))];
+        let judge = |procs: &[ProcInfo]| {
+            let mut items = judge_orphans(vec![path.clone()], &[], &removed, procs);
+            items.remove(0)
+        };
+        let old = SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        for path in [&file, &path] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(judge(&[]).verdict.is_safe());
+        assert_eq!(judge(&[]).size, 3);
+        let helper = ProcInfo {
+            pid: 8,
+            name: "com.contoh.foozle.Helper".into(),
+            ..Default::default()
+        };
+        assert!(!judge(&[helper]).verdict.is_safe());
+        std::fs::write(&file, "baru").unwrap();
+        assert!(!judge(&[]).verdict.is_safe());
+    }
+
+    #[test]
+    fn only_our_own_removal_is_recorded() {
+        let mut own = app("Foozle", "com.contoh.foozle", Path::new("/x/Foozle.app"));
+        let removed = [PathBuf::from("/x/Foozle.app")];
+        assert!(removed_by_us(&own, &removed));
+        assert!(!removed_by_us(&own, &[]), "sudah hilang sebelumnya");
+        own.location_derived = true;
+        assert!(!removed_by_us(&own, &removed));
     }
 
     #[test]

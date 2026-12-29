@@ -19,6 +19,9 @@ const RECENT_REASON: &str = "diubah kurang dari 30 hari lalu";
 const CONTAINER_REASON: &str =
     "folder Containers: bisa berisi dokumen dan data yang dibuat di aplikasi itu";
 
+const NO_KEPT_COPY: &str =
+    "tidak ada salinan yang disisakan di luar cache, folder sementara, atau data aplikasi";
+
 /// Urut dari yang paling aman.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Safety {
@@ -86,19 +89,14 @@ impl Verdict {
         self.reasons.join("; ")
     }
 
-    /// Turunkan penilaian bila pemakainya baru terlihat sekarang.
-    pub fn now_used_by(&mut self, users: &Users) {
-        if users.is_empty() {
-            return;
+    /// Penilaian yang sama setelah semua salinan yang layak disimpan dipilih.
+    pub fn without_kept_copy(&self) -> Self {
+        let mut verdict = self.clone();
+        if verdict.is_safe() {
+            verdict.level = Safety::HatiHati;
+            verdict.reasons = vec![NO_KEPT_COPY.to_string()];
         }
-        if self.is_safe() {
-            self.level = Safety::HatiHati;
-            self.reasons.clear();
-        }
-        let reason = used_reason(users);
-        if !self.reasons.contains(&reason) {
-            self.reasons.push(reason);
-        }
+        verdict
     }
 }
 
@@ -213,6 +211,11 @@ fn runs_installed_script(cmd: &str) -> bool {
     })
 }
 
+/// Ditinggalkan induknya dan bukan bagian dari sistem atau aplikasi.
+fn is_abandoned(p: &ProcInfo) -> bool {
+    p.flags.stray || p.flags.orphan && is_dev(p) && p.exe.as_deref().is_some_and(is_apple_dev_tool)
+}
+
 /// Dinilai dari `p` dan `p.flags` saja.
 pub fn process(p: &ProcInfo) -> Verdict {
     if p.pid == std::process::id() {
@@ -231,14 +234,24 @@ pub fn process(p: &ProcInfo) -> Verdict {
     let known =
         is_dev(p) || is_shell(p) || is(SMALL_TOOLS) || p.exe.as_deref().is_some_and(is_dev_place);
     let f = &p.flags;
-    let stray = f.stray || f.orphan && is_dev(p) && p.exe.as_deref().is_some_and(is_apple_dev_tool);
+    let stray = is_abandoned(p);
     let mut why = doubts([
         (!p.own_user, "milik pengguna lain atau sistem"),
         (p.has_window, "punya jendela yang terbuka"),
         (
-            !f.background && !p.has_window,
+            !p.window_known && !p.has_window,
+            "tidak bisa dipastikan punya jendela atau tidak",
+        ),
+        (
+            p.tty == Some(true),
             "terhubung ke terminal yang masih terbuka",
         ),
+        (
+            p.own_user && p.tty.is_none(),
+            "tidak bisa dipastikan terhubung ke terminal atau tidak",
+        ),
+        (p.has_children, "masih punya proses anak yang berjalan"),
+        (p.recently_busy, "baru saja memakai CPU"),
         (p.autostart, "terdaftar jalan otomatis saat masuk"),
         (
             is(SERVICES),
@@ -292,13 +305,18 @@ pub fn launched_by(p: &ProcInfo, by_pid: &HashMap<u32, &ProcInfo>) -> String {
             .filter(|parent| parent.pid > 1 && parent.start_time <= p.start_time)
     };
     let label = |p: &ProcInfo| format!("{} ({})", p.name, p.pid);
+    const STOPPED: &str = "induknya sudah berhenti";
+    if is_abandoned(p) {
+        return STOPPED.into();
+    }
     let Some(first) = parent(p) else {
-        let text = if p.flags.stray {
-            "induknya sudah berhenti"
-        } else {
-            "sistem"
-        };
-        return text.into();
+        return match p.ppid {
+            None => "tidak diketahui",
+            Some(0 | 1) => "sistem",
+            Some(_) if p.start_time == 0 => "tidak diketahui",
+            Some(_) => STOPPED,
+        }
+        .into();
     };
     let is_app = |p: &ProcInfo| {
         let bundled = |exe: &Path| exe.to_string_lossy().contains(".app/Contents/MacOS/");
@@ -335,9 +353,17 @@ pub struct FileFacts<'a> {
 pub enum Copy {
     /// Bukan dari pencarian duplikat.
     No,
-    /// Salinan tertua, yang sebaiknya disisakan.
+    /// Salinan yang sebaiknya disisakan.
     Original,
-    Duplicate,
+    /// `kept`: ada salinan lain yang disisakan di tempat yang layak
+    /// ([`is_lasting_copy`]).
+    Duplicate { kept: bool },
+}
+
+/// Salinan di sini boleh diandalkan sebagai satu-satunya yang tersisa: bukan di
+/// cache, folder sementara, atau folder yang isinya diatur aplikasi.
+pub fn is_lasting_copy(path: &Path, home: Option<&Path>) -> bool {
+    !in_managed_folder(path, home)
 }
 
 pub fn file(f: &FileFacts, home: Option<&Path>, now: SystemTime) -> Verdict {
@@ -355,12 +381,15 @@ pub fn file(f: &FileFacts, home: Option<&Path>, now: SystemTime) -> Verdict {
         why.extend(doubts([
             (
                 f.copy == Copy::Original,
-                "salinan tertua; sebaiknya ini yang disisakan",
+                "sebaiknya salinan ini yang disisakan",
             ),
+            (f.copy == Copy::Duplicate { kept: false }, NO_KEPT_COPY),
             (
-                in_managed_folder(f.path, home),
+                in_managed_folder(f.path, home)
+                    && !home.is_some_and(|home| in_user_cache(f.path, home)),
                 "di folder yang diatur aplikasi atau alat, jadi mungkin dibutuhkan",
             ),
+            (recent, recent_reason(f.modified)),
         ]));
         return Verdict::from_doubts(
             why,
@@ -406,8 +435,9 @@ fn in_user_cache(path: &Path, home: &Path) -> bool {
 }
 
 /// `path` di dalam folder yang isinya diatur aplikasi atau alat: data aplikasi,
-/// folder tersembunyi, dependensi, bundel aplikasi, atau pustaka foto. Salinan
-/// di sana biasanya memang dibutuhkan, jadi user harus memilihnya sendiri.
+/// folder tersembunyi, dependensi, bundel, pustaka media, atau folder
+/// sementara. Salinan di sana biasanya memang dibutuhkan atau bisa hilang
+/// sendiri, jadi user harus memilihnya sendiri.
 fn in_managed_folder(path: &Path, home: Option<&Path>) -> bool {
     const BUNDLES: &[&str] = &[
         ".app",
@@ -417,7 +447,23 @@ fn in_managed_folder(path: &Path, home: Option<&Path>) -> bool {
         ".aplibrary",
         ".lrlibrary",
         ".lrdata",
+        ".lrcat",
+        ".lrcat-data",
+        ".framework",
+        ".bundle",
+        ".fcpbundle",
+        ".imovielibrary",
+        ".logicx",
+        ".band",
+        ".musiclibrary",
+        ".tvlibrary",
+        ".xcodeproj",
+        ".xcworkspace",
+        ".dtbase2",
+        ".sparsebundle",
     ];
+    /// Isinya diatur sistem atau bisa dibuang kapan saja.
+    const SYSTEM: &[&str] = &["/Library", "/tmp", "/private", "/var", "C:/ProgramData"];
     let Some(home) = home else {
         return true;
     };
@@ -432,13 +478,20 @@ fn in_managed_folder(path: &Path, home: Option<&Path>) -> bool {
         .flatten()
         .any(|path| {
             let text = normalize(path);
-            app_data.iter().any(|dir| inside(&text, dir))
+            let at_home = homes.iter().flatten().any(|h| inside(&text, &normalize(h)));
+            let temp = [normalize(&std::env::temp_dir())];
+            let system = SYSTEM.iter().map(|dir| normalize(Path::new(dir)));
+            !at_home && system.chain(temp).any(|dir| inside(&text, &dir))
+                || path.ancestors().any(|entry| {
+                    let name = entry.file_name().unwrap_or_default().to_string_lossy();
+                    let name = name.to_lowercase();
+                    BUNDLES.iter().any(|end| name.ends_with(end))
+                })
+                || app_data.iter().any(|dir| inside(&text, dir))
                 || path.ancestors().skip(1).any(|dir| {
                     let name = dir.file_name().unwrap_or_default().to_string_lossy();
                     let name = name.to_lowercase();
-                    name.starts_with('.')
-                        || name == "node_modules"
-                        || BUNDLES.iter().any(|end| name.ends_with(end))
+                    name.starts_with('.') || name == "node_modules"
                 })
         })
 }
@@ -476,6 +529,10 @@ pub fn artifact(art: &Artifact, home: Option<&Path>, now: SystemTime) -> Verdict
             "tidak ada daftar paket di sebelahnya, jadi sulit dibuat ulang",
         ),
         (agent && !idle, "diubah kurang dari 24 jam lalu"),
+        (
+            agent && !art.opened_checked && art.users.is_empty(),
+            "pemakainya belum diperiksa",
+        ),
         (
             agent && idle && !is_clearly_abandoned(art, now),
             "namanya bisa jadi folder buatan Anda sendiri",
@@ -540,9 +597,14 @@ fn is_regenerable(path: &Path) -> bool {
         || names.iter().any(|name| *name == ".cache")
 }
 
-/// Sisa aplikasi yang masih terpasang. `running`: prosesnya masih berjalan;
-/// `claimed`: lebih mungkin milik aplikasi lain.
-pub fn leftover(path: &Path, claimed: bool, running: bool, protected: Option<&str>) -> Verdict {
+/// Sisa aplikasi yang masih terpasang. `running`: prosesnya masih berjalan,
+/// `None` bila belum diketahui; `claimed`: lebih mungkin milik aplikasi lain.
+pub fn leftover(
+    path: &Path,
+    claimed: bool,
+    running: Option<bool>,
+    protected: Option<&str>,
+) -> Verdict {
     if let Some(why) = protected {
         return Verdict::danger(why, SYSTEM_EFFECT);
     }
@@ -555,7 +617,11 @@ pub fn leftover(path: &Path, claimed: bool, running: bool, protected: Option<&st
             !regenerable && !container,
             "data atau setelan aplikasi, mungkin berisi pekerjaan Anda",
         ),
-        (running, "aplikasinya sedang berjalan"),
+        (running == Some(true), "aplikasinya sedang berjalan"),
+        (
+            running.is_none(),
+            "belum diketahui apakah aplikasinya sedang berjalan",
+        ),
     ]);
     let effect = if regenerable {
         "Cache dibuat ulang otomatis; aplikasi mungkin sedikit lambat saat pertama dibuka."
@@ -623,6 +689,8 @@ mod tests {
             name: name.into(),
             exe: Some(exe.into()),
             own_user: true,
+            window_known: true,
+            tty: Some(false),
             age_secs: 4000,
             start_time: 100,
             ..Default::default()
@@ -663,6 +731,46 @@ mod tests {
                 "ada jendela",
                 ProcInfo {
                     has_window: true,
+                    ..node()
+                },
+                HatiHati,
+            ),
+            (
+                "jendela tidak terbaca",
+                ProcInfo {
+                    window_known: false,
+                    ..node()
+                },
+                HatiHati,
+            ),
+            (
+                "terminal terbuka",
+                ProcInfo {
+                    tty: Some(true),
+                    ..node()
+                },
+                HatiHati,
+            ),
+            (
+                "terminal tidak terbaca",
+                ProcInfo {
+                    tty: None,
+                    ..node()
+                },
+                HatiHati,
+            ),
+            (
+                "punya anak",
+                ProcInfo {
+                    has_children: true,
+                    ..node()
+                },
+                HatiHati,
+            ),
+            (
+                "sedang bekerja",
+                ProcInfo {
+                    recently_busy: true,
                     ..node()
                 },
                 HatiHati,
@@ -804,7 +912,17 @@ mod tests {
         assert_eq!(launched_by(&node, &by_pid), "zsh (6), dari Terminal (5)");
         assert_eq!(launched_by(&shell, &by_pid), "Terminal (5)");
         assert_eq!(launched_by(&app, &by_pid), "sistem");
-        assert_eq!(launched_by(&reused, &by_pid), "sistem");
+        assert_eq!(launched_by(&reused, &by_pid), "induknya sudah berhenti");
+        let unread = ProcInfo {
+            start_time: 0,
+            ..reused.clone()
+        };
+        assert_eq!(launched_by(&unread, &by_pid), "tidak diketahui");
+        let orphan = ProcInfo {
+            ppid: None,
+            ..unread
+        };
+        assert_eq!(launched_by(&orphan, &by_pid), "tidak diketahui");
         let mut left = proc(9, 1, "node", "/x/node");
         left.flags.stray = true;
         assert_eq!(launched_by(&left, &by_pid), "induknya sudah berhenti");
@@ -830,6 +948,8 @@ mod tests {
             file(&facts, Some(Path::new(HOME)), now).level
         };
         let no = Copy::No;
+        let dupe = Copy::Duplicate { kept: true };
+        let last = Copy::Duplicate { kept: false };
         for (path, days, users, copy, protected, expected) in [
             ("/home/saya/.cache/x/a.bin", 40, Some(none), no, None, Aman),
             (
@@ -882,27 +1002,31 @@ mod tests {
                 HatiHati,
             ),
             ("/home/saya/x/a.sqlite", 400, Some(none), no, None, HatiHati),
+            ("/home/saya/D/a.jpg", 40, Some(none), dupe, None, Aman),
+            ("/home/saya/D/a.jpg", 40, Some(none), last, None, HatiHati),
             (
-                "/home/saya/D/a.jpg",
-                1,
+                "/home/saya/Library/Caches/a",
+                40,
                 Some(none),
-                Copy::Duplicate,
+                dupe,
                 None,
                 Aman,
             ),
             (
-                "/home/saya/D/a.jpg",
-                400,
-                None,
-                Copy::Duplicate,
+                "/home/saya/Library/Caches/a",
+                40,
+                Some(none),
+                last,
                 None,
                 HatiHati,
             ),
+            ("/home/saya/D/a.jpg", 1, Some(none), dupe, None, HatiHati),
+            ("/home/saya/D/a.jpg", 400, None, dupe, None, HatiHati),
             (
                 "/home/saya/D/a.jpg",
                 400,
                 Some(&user[..]),
-                Copy::Duplicate,
+                dupe,
                 None,
                 HatiHati,
             ),
@@ -918,7 +1042,7 @@ mod tests {
                 "/home/saya/.config/a",
                 400,
                 Some(none),
-                Copy::Duplicate,
+                dupe,
                 None,
                 HatiHati,
             ),
@@ -926,7 +1050,7 @@ mod tests {
                 "/usr/x",
                 400,
                 Some(none),
-                Copy::Duplicate,
+                dupe,
                 Some("folder sistem"),
                 Bahaya,
             ),
@@ -949,6 +1073,33 @@ mod tests {
         ] {
             assert!(in_managed_folder(Path::new(path), Some(home)), "{path}");
         }
+        for name in [
+            "a.framework",
+            "a.bundle",
+            "a.fcpbundle",
+            "a.imovielibrary",
+            "a.logicx",
+            "a.band",
+            "a.musiclibrary",
+            "a.tvlibrary",
+            "a.xcodeproj",
+            "a.xcworkspace",
+            "a.lrdata",
+            "a.dtBase2",
+            "a.sparsebundle",
+        ] {
+            let path = home.join("Documents").join(name).join("x/a.bin");
+            assert!(in_managed_folder(&path, Some(home)), "{name}");
+        }
+        let catalog = home.join("Pictures/Foto.lrcat");
+        assert!(in_managed_folder(&catalog, Some(home)));
+        for path in [
+            "/tmp/a.bin",
+            "/var/folders/x/a.bin",
+            "/Library/Caches/a.bin",
+        ] {
+            assert!(!is_lasting_copy(Path::new(path), Some(home)), "{path}");
+        }
         for path in ["/home/saya/Documents/.a.bin", "/home/saya/Downloads/a.bin"] {
             assert!(!in_managed_folder(Path::new(path), Some(home)), "{path}");
             assert!(in_managed_folder(Path::new(path), None));
@@ -969,6 +1120,7 @@ mod tests {
                 last_used,
                 in_use,
                 users: Vec::new(),
+                opened_checked: true,
             };
             artifact(&art, Some(Path::new(HOME)), now).level
         };
@@ -1044,6 +1196,7 @@ mod tests {
             last_used: None,
             in_use: true,
             users: vec![(9, "node".into())],
+            opened_checked: true,
         };
         let home = Some(Path::new(HOME));
         let verdict = artifact(&art, home, SystemTime::now());
@@ -1067,8 +1220,9 @@ mod tests {
 
     #[test]
     fn leftover_table() {
-        let check =
-            |path: &str, claimed, running| leftover(Path::new(path), claimed, running, None).level;
+        let check = |path: &str, claimed, running| {
+            leftover(Path::new(path), claimed, Some(running), None).level
+        };
         for (path, claimed, running, expected) in [
             ("/U/a/Library/Caches/com.a.b", false, false, Aman),
             ("/U/a/Library/Logs/B", false, false, Aman),
@@ -1085,8 +1239,15 @@ mod tests {
         ] {
             assert_eq!(check(path, claimed, running), expected, "{path}");
         }
-        let blocked = leftover(Path::new("/usr/x"), false, false, Some("folder sistem"));
+        let blocked = leftover(
+            Path::new("/usr/x"),
+            false,
+            Some(false),
+            Some("folder sistem"),
+        );
         assert_eq!(blocked.level, Bahaya);
+        let cache = Path::new("/U/a/Library/Caches/com.a.b");
+        assert_eq!(leftover(cache, false, None, None).level, HatiHati);
         assert_eq!(installed_app(false).level, HatiHati);
     }
 
@@ -1121,13 +1282,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_user_downgrades_and_empty_is_not_unused() {
+    fn losing_the_kept_copy_downgrades_and_empty_is_not_unused() {
         let mut verdict = Verdict::from_doubts(Vec::new(), "aman", "x");
-        verdict.now_used_by(&[]);
         assert!(verdict.is_safe());
-        verdict.now_used_by(&[(4, "vim".into())]);
+        verdict = verdict.without_kept_copy();
         assert_eq!(verdict.level, HatiHati);
-        assert_eq!(verdict.reasons, ["sedang dipakai vim (4)"]);
+        assert_eq!(verdict.reasons, [NO_KEPT_COPY]);
         assert_eq!(users_text(None), "belum diperiksa");
         assert_eq!(users_text(Some(&[])), "tidak terdeteksi");
         let many: Vec<_> = (1..=5).map(|pid| (pid, "n".to_string())).collect();

@@ -59,6 +59,8 @@ pub struct Artifact {
     pub in_use: bool,
     /// Proses yang terlihat memakainya; kosong bukan berarti tidak dipakai.
     pub users: Vec<(u32, String)>,
+    /// [`mark_opened`] berhasil memeriksa semua file yang diwakilkan.
+    pub opened_checked: bool,
 }
 
 /// Jenis artefak `dir`, dari namanya dan penanda di sebelah atau di dalamnya.
@@ -186,6 +188,7 @@ fn measure(path: PathBuf, kind: ArtifactKind, project: PathBuf) -> Option<Artifa
         last_used,
         in_use: false,
         users: Vec::new(),
+        opened_checked: false,
     })
 }
 
@@ -306,6 +309,7 @@ pub fn mark_opened(arts: &mut [Artifact]) {
         .collect();
     let opened = crate::files::openers(&probes.concat());
     for (art, probes) in arts.iter_mut().zip(probes) {
+        art.opened_checked = probes.iter().all(|path| opened.contains_key(path));
         for user in probes.iter().filter_map(|path| opened.get(path)).flatten() {
             if !art.users.contains(user) {
                 art.users.push(user.clone());
@@ -908,6 +912,7 @@ mod tests {
                 last_used: Some(now - idle),
                 in_use: false,
                 users: Vec::new(),
+                opened_checked: false,
             };
             is_clearly_abandoned(&art, now)
         };

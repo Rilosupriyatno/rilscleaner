@@ -33,12 +33,13 @@ penilaian otomatis: "tidak terdeteksi" bukan berarti pasti tidak dipakai.
 ### Uninstaller
 
 - Daftar aplikasi terpasang beserta sisa-sisanya (cache, preferensi, log, data pendukung,
-  launch agent/service), dengan centang per item.
+  launch agent/service), dengan centang per item. Hanya yang berbadge Aman yang tercentang
+  secara bawaan.
 - **Hapus Paksa**: hentikan prosesnya (termasuk pembantu dan ekstensinya), hapus aplikasinya,
   lalu sisanya.
 - **Sisa Yatim**: sisa aplikasi yang sudah tidak terpasang. Ini hasil tebakan, jadi tidak
   tercentang secara bawaan; periksa dulu sebelum menghapus. Berbadge Aman hanya bila pencopotan
-  aplikasinya tercatat di log RilsCleaner.
+  aplikasinya oleh RilsCleaner tercatat di log dalam 90 hari terakhir.
 
 ### File Besar
 

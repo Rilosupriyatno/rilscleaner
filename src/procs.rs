@@ -31,6 +31,14 @@ pub struct ProcInfo {
     pub start_time: u64,
     pub own_user: bool,
     pub has_window: bool,
+    /// Daftar jendela berhasil dibaca; bila tidak, `has_window` bukan bukti.
+    pub window_known: bool,
+    /// Terhubung ke terminal yang masih terbuka; `None` bila tidak terbaca.
+    pub tty: Option<bool>,
+    /// Punya proses anak yang masih berjalan.
+    pub has_children: bool,
+    /// Memakai CPU dalam menit terakhir.
+    pub recently_busy: bool,
     pub autostart: bool,
     pub ports: Vec<u16>,
     pub flags: ProcFlags,
@@ -78,6 +86,9 @@ const WINDOWS_TTL: Duration = Duration::from_secs(5);
 const AUTOSTART_TTL: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const TERM_WAIT: Duration = Duration::from_secs(2);
+/// Persen satu inti; di atas ini proses dianggap sedang bekerja.
+const BUSY_CPU: f32 = 1.0;
+const BUSY_MEMORY: Duration = Duration::from_secs(60);
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// Nama proses dev untuk filter "Sisa agent".
@@ -681,11 +692,9 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 /// PID yang punya jendela; `None` bila sistem tidak bisa memberi tahu.
 #[cfg(target_os = "macos")]
 fn window_pids() -> Option<HashSet<u32>> {
-    Some(foreground_pids(&output_of(
-        "/usr/bin/lsappinfo",
-        &["list"],
-        TOOL_TIMEOUT,
-    )?))
+    let list = output_of("/usr/bin/lsappinfo", &["list"], TOOL_TIMEOUT)?;
+    // Finder selalu ada di sesi grafis; tanpa satu pun, daftarnya tidak terbaca.
+    Some(foreground_pids(&list)).filter(|pids| !pids.is_empty())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -736,13 +745,32 @@ fn wmctrl_pids(list: &str) -> HashSet<u32> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn has_tty(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| stat_has_tty(&s))
+fn has_tty(pid: u32) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat_has_tty(&stat))
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn has_tty(_pid: u32) -> bool {
-    false
+/// `None` untuk proses user lain, yang tidak boleh dibaca.
+#[cfg(target_os = "macos")]
+fn has_tty(pid: u32) -> Option<bool> {
+    const NO_DEVICE: u32 = u32::MAX;
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_bsdinfo hanya berisi bilangan, jadi nol semua sah; kernel
+    // menulis paling banyak `size` byte ke sana.
+    let (read, info) = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let buffer = (&raw mut info).cast();
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, buffer, size);
+        (read, info)
+    };
+    (read == size).then_some(info.e_tdev != NO_DEVICE)
+}
+
+/// Windows tidak punya terminal pengendali; konsolnya tetap berupa jendela.
+#[cfg(windows)]
+fn has_tty(_pid: u32) -> Option<bool> {
+    Some(false)
 }
 
 /// Kolom `tty_nr` di /proc/PID/stat. Nama proses bisa berisi ")" dan spasi,
@@ -776,6 +804,8 @@ pub struct Sampler {
     system: System,
     windows: Cached<Option<HashSet<u32>>>,
     autostart: Cached<Autostart>,
+    /// Kapan tiap proses (PID, waktu mulai) terakhir terlihat bekerja.
+    busy: HashMap<(u32, u64), Instant>,
 }
 
 impl Default for Sampler {
@@ -792,6 +822,7 @@ impl Sampler {
             system,
             windows: Cached::default(),
             autostart: Cached::default(),
+            busy: HashMap::new(),
         }
     }
 
@@ -824,6 +855,11 @@ impl Sampler {
             .filter(|p| p.thread_kind().is_none() && is_live(p))
             .map(|p| self.describe(p, own_user, &ports, &gpu))
             .collect();
+        self.busy.retain(|_, at| at.elapsed() < BUSY_MEMORY);
+        for p in procs.iter().filter(|p| p.cpu >= BUSY_CPU) {
+            self.busy.insert((p.pid, p.start_time), Instant::now());
+        }
+        let parents = live_parents(&procs);
         let own = own_ancestors(|pid| {
             let p = processes.get(&Pid::from_u32(pid))?;
             Some((p.parent().map(Pid::as_u32), p.start_time()))
@@ -831,6 +867,8 @@ impl Sampler {
         for p in &mut procs {
             p.flags.session = own.contains(&p.pid);
             p.flags.protected |= p.flags.session;
+            p.has_children = parents.contains(&p.pid);
+            p.recently_busy = self.busy.contains_key(&(p.pid, p.start_time));
             p.verdict = verdict::process(p);
         }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
@@ -869,17 +907,20 @@ impl Sampler {
             cwd: p.cwd().map(Path::to_path_buf),
             cpu: p.cpu_usage(),
             mem: p.memory(),
-            age_secs: p.run_time(),
+            // Waktu mulai proses yang tidak terbaca adalah 0, bukan tahun 1970.
+            age_secs: if p.start_time() == 0 { 0 } else { p.run_time() },
             start_time: p.start_time(),
             own_user: own_user.is_some() && p.user_id() == own_user,
             has_window: windows.is_some_and(|w| w.contains(&pid)),
+            window_known: windows.is_some() && !sees_only_some_windows(),
+            tty: has_tty(pid),
             ports: ports.get(&pid).cloned().unwrap_or_default(),
             gpu: gpu.get(&pid).copied(),
             ..Default::default()
         };
         info.autostart = self.autostart.value.contains(&info);
         // Tanpa daftar jendela, terminal yang terpasang berarti masih dipakai.
-        let background = !info.has_window && (windows.is_some() || !has_tty(pid));
+        let background = !info.has_window && (windows.is_some() || info.tty != Some(true));
         info.flags = classify_as(&info, self.parent_alive(p), background);
         info
     }
@@ -895,6 +936,21 @@ impl Sampler {
             is_live(parent) && !adopter && parent.start_time() <= p.start_time()
         })
     }
+}
+
+/// Di Wayland, `wmctrl` hanya melihat jendela aplikasi X11.
+fn sees_only_some_windows() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// PID yang punya anak; "anak" yang lebih tua hanya memakai ulang PID induknya.
+fn live_parents(procs: &[ProcInfo]) -> HashSet<u32> {
+    let started: HashMap<u32, u64> = procs.iter().map(|p| (p.pid, p.start_time)).collect();
+    let parent = |p: &ProcInfo| {
+        let parent = p.ppid?;
+        (*started.get(&parent)? <= p.start_time).then_some(parent)
+    };
+    procs.iter().filter_map(parent).collect()
 }
 
 fn is_live(p: &Process) -> bool {
@@ -1212,6 +1268,62 @@ mod tests {
             assert_eq!(is_system_program(Path::new(exe)), expected, "{exe}");
             assert_eq!(classify(&with_exe(exe), true).protected, expected, "{exe}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn controlling_terminal_is_detected() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let quiet = |command: &mut Command| {
+            command.stdin(Stdio::null()).stdout(Stdio::null());
+            command.spawn().unwrap()
+        };
+        let mut detached = Command::new("/bin/sleep");
+        detached.arg("20");
+        // SAFETY: setsid aman dipanggil di antara fork dan exec.
+        unsafe {
+            detached.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut detached = quiet(&mut detached);
+        // `script` menjalankan perintahnya di terminal semu baru.
+        let mut script =
+            quiet(Command::new("/usr/bin/script").args(["-q", "/dev/null", "/bin/sleep", "20"]));
+        std::thread::sleep(Duration::from_millis(500));
+        let without = has_tty(detached.id());
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        let parent = Some(Pid::from_u32(script.id()));
+        let inside = system.processes().values().find(|p| p.parent() == parent);
+        let with = inside.map(|p| has_tty(p.pid().as_u32()));
+        inside.map(|p| p.kill());
+        for child in [&mut detached, &mut script] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(without, Some(false));
+        assert_eq!(with, Some(Some(true)));
+        assert_eq!(has_tty(u32::MAX), None);
+    }
+
+    #[test]
+    fn only_younger_processes_count_as_children() {
+        let proc = |pid, ppid, start_time| ProcInfo {
+            pid,
+            ppid: Some(ppid),
+            start_time,
+            ..Default::default()
+        };
+        let procs = [
+            proc(5, 1, 10),
+            proc(6, 5, 20),
+            proc(7, 6, 15),
+            proc(8, 99, 1),
+        ];
+        assert_eq!(live_parents(&procs), HashSet::from([5]));
     }
 
     #[test]
