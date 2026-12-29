@@ -68,6 +68,48 @@ pub struct Snapshot {
     pub mem_used: u64,
     pub mem_total: u64,
     pub gpu_total: Option<f32>,
+    /// Disk tempat folder home; `None` bila tidak terbaca.
+    pub storage: Option<Storage>,
+}
+
+/// Ruang sebuah disk, dalam byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Storage {
+    pub total: u64,
+    /// Yang masih bisa dipakai user.
+    pub available: u64,
+}
+
+impl Storage {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+}
+
+/// Disk yang titik kaitnya paling panjang membawahi `path`.
+pub fn storage_of(disks: &[(PathBuf, Storage)], path: &Path) -> Option<Storage> {
+    disks
+        .iter()
+        .filter(|(mount, s)| s.total > 0 && path.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.components().count())
+        .map(|(_, s)| *s)
+}
+
+fn home_storage() -> Option<Storage> {
+    let home = dirs::home_dir()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks: Vec<(PathBuf, Storage)> = disks
+        .list()
+        .iter()
+        .map(|d| {
+            let storage = Storage {
+                total: d.total_space(),
+                available: d.available_space(),
+            };
+            (d.mount_point().to_path_buf(), storage)
+        })
+        .collect();
+    storage_of(&disks, &home)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +927,7 @@ impl Sampler {
             mem_used: self.system.used_memory(),
             mem_total: self.system.total_memory(),
             gpu_total: gpu::total(),
+            storage: home_storage(),
         }
     }
 
@@ -1642,6 +1685,8 @@ mod tests {
         let expected = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(cwd, expected);
         assert!(snap.mem_total > 0 && snap.mem_used <= snap.mem_total);
+        let disk = snap.storage.expect("disk home terbaca");
+        assert!(disk.total > 0 && disk.available <= disk.total);
     }
 
     #[test]
@@ -1874,5 +1919,24 @@ mod tests {
             let _ = child.wait();
             assert!(alive && !reused);
         }
+    }
+
+    #[test]
+    fn storage_is_the_deepest_mount_holding_the_path() {
+        let disk = |total| Storage {
+            total,
+            available: 1,
+        };
+        let disks = [
+            (PathBuf::from("/"), disk(10)),
+            (PathBuf::from("/System/Volumes/Data"), disk(20)),
+            (PathBuf::from("/Volumes/USB"), disk(30)),
+            (PathBuf::from("/kosong"), disk(0)),
+        ];
+        let of = |p: &str| storage_of(&disks, Path::new(p)).map(|s| s.total);
+        assert_eq!(of("/Users/a"), Some(10));
+        assert_eq!(of("/System/Volumes/Data/Users/a"), Some(20));
+        assert_eq!(of("/Volumes/USB/x"), Some(30));
+        assert_eq!(of("/kosong/x"), Some(10), "disk 0 byte dilewati");
     }
 }

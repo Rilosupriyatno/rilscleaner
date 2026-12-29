@@ -23,7 +23,7 @@ blake3 = "1.8.9"
 dirs = "7.0.0"
 eframe = "0.29"
 serde_json = "1.0.157"
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
 trash = "5.4.2"
 walkdir = "3.1.1"
 

@@ -314,21 +314,49 @@ pub fn mark_sessions(arts: &mut [Artifact], procs: &[ProcInfo], claude_dir: &Pat
     let complete = procs
         .iter()
         .filter(|p| p.own_user && matches!(p.name.as_str(), "claude" | "claude.exe"))
-        .all(|p| live.values().any(|(pid, _)| *pid == p.pid));
+        .all(|p| live.values().any(|(pid, ..)| *pid == p.pid));
+    let mut starts = None;
+    // Lahirnya tiap folder `s/<angka>`: transkrip milik folder terakhir sebelumnya.
+    let births: Vec<SystemTime> = arts
+        .iter()
+        .filter(|a| a.kind == ArtifactKind::AgentScratch)
+        .filter(|a| {
+            a.project
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_number)
+        })
+        .filter_map(|a| fs::metadata(&a.project).and_then(|m| m.created()).ok())
+        .collect();
     for art in arts
         .iter_mut()
         .filter(|a| a.kind == ArtifactKind::AgentScratch)
     {
-        let Some(id) = art
+        let name = art
             .project
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| is_uuid(n))
-        else {
+            .unwrap_or("");
+        let born = fs::metadata(&art.project).and_then(|m| m.created()).ok();
+        let owner = if is_uuid(name) {
+            live.get(name)
+        } else if is_number(name) {
+            // `s/<angka>` tidak memuat ID sesi; folder ini dibuat saat sesinya mulai.
+            let Some(born) = born else {
+                continue;
+            };
+            live.values()
+                .filter_map(|session| {
+                    let gap = session.2?.duration_since(born).ok()?;
+                    (gap <= BIRTH_SLACK).then_some((gap, session))
+                })
+                .min_by_key(|(gap, _)| *gap)
+                .map(|(_, session)| session)
+        } else {
             continue;
         };
-        art.session = match live.get(id) {
-            Some((pid, title)) => {
+        art.session = match owner {
+            Some((pid, title, _)) => {
                 art.users.push((*pid, format!("sesi Claude \"{title}\"")));
                 art.in_use = true;
                 Some(AgentSession::Live {
@@ -338,12 +366,19 @@ pub fn mark_sessions(arts: &mut [Artifact], procs: &[ProcInfo], claude_dir: &Pat
             }
             None if complete => {
                 let folder = art.project.parent().and_then(|p| p.file_name());
-                let transcript = folder.map(|f| {
-                    claude_dir
-                        .join("projects")
-                        .join(f)
-                        .join(format!("{id}.jsonl"))
-                });
+                let transcript = match (is_uuid(name), born) {
+                    (true, _) => folder.map(|f| {
+                        claude_dir
+                            .join("projects")
+                            .join(f)
+                            .join(format!("{name}.jsonl"))
+                    }),
+                    (false, Some(born)) => {
+                        let starts = starts.get_or_insert_with(|| transcript_starts(claude_dir));
+                        transcript_born_with(starts, born, &births)
+                    }
+                    (false, None) => None,
+                };
                 Some(AgentSession::Ended {
                     title: transcript.as_deref().and_then(session_title),
                 })
@@ -353,8 +388,74 @@ pub fn mark_sessions(arts: &mut [Artifact], procs: &[ProcInfo], claude_dir: &Pat
     }
 }
 
-/// ID sesi ke (PID, nama) dari `<pid>.json` yang prosesnya masih berjalan.
-fn live_sessions(dir: &Path, procs: &[ProcInfo]) -> HashMap<String, (u32, String)> {
+/// Waktu pesan pertama tiap transkrip di `claude_dir/projects/*/*.jsonl`.
+fn transcript_starts(claude_dir: &Path) -> Vec<(SystemTime, PathBuf)> {
+    use std::io::BufRead;
+    subdirs(&claude_dir.join("projects"))
+        .flat_map(|dir| fs::read_dir(dir.path()).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|path| {
+            let file = fs::File::open(&path).ok()?;
+            let start = std::io::BufReader::new(file)
+                .lines()
+                .take(20)
+                .map_while(Result::ok)
+                .find_map(|line| {
+                    let json: serde_json::Value = serde_json::from_str(&line).ok()?;
+                    parse_utc(json["timestamp"].as_str()?)
+                })?;
+            Some((start, path))
+        })
+        .collect()
+}
+
+/// Transkrip satu-satunya yang mulai tak lama setelah folder lahir pada `born`,
+/// tanpa folder lain (`births`) yang lahir di antaranya.
+fn transcript_born_with(
+    starts: &[(SystemTime, PathBuf)],
+    born: SystemTime,
+    births: &[SystemTime],
+) -> Option<PathBuf> {
+    let mine = |t: SystemTime| {
+        t.duration_since(born)
+            .is_ok_and(|gap| gap <= TRANSCRIPT_SLACK)
+            && !births.iter().any(|b| *b > born && *b <= t)
+    };
+    let mut hits = starts.iter().filter(|(t, _)| mine(*t));
+    match (hits.next(), hits.next()) {
+        (Some((_, path)), None) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// `2026-12-29T09:57:25.262Z` sebagai waktu UTC.
+fn parse_utc(text: &str) -> Option<SystemTime> {
+    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Hari sejak 1970-01-01 (algoritma days_from_civil).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s).ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Pesan pertama sebuah sesi tertulis paling lambat sekian setelah foldernya.
+const TRANSCRIPT_SLACK: Duration = Duration::from_secs(10);
+
+/// Folder `s/<angka>` lahir sesaat sebelum sesinya tercatat mulai.
+const BIRTH_SLACK: Duration = Duration::from_secs(3);
+
+/// ID sesi ke (PID, nama, waktu mulai) dari `<pid>.json` yang prosesnya masih berjalan.
+fn live_sessions(
+    dir: &Path,
+    procs: &[ProcInfo],
+) -> HashMap<String, (u32, String, Option<SystemTime>)> {
     let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
     let Ok(entries) = fs::read_dir(dir) else {
         return HashMap::new();
@@ -367,7 +468,10 @@ fn live_sessions(dir: &Path, procs: &[ProcInfo]) -> HashMap<String, (u32, String
             let pid = u32::try_from(json["pid"].as_u64()?).ok()?;
             let id = json["sessionId"].as_str()?.to_string();
             let name = json["name"].as_str().unwrap_or("tanpa nama").to_string();
-            alive.contains(&pid).then_some((id, (pid, name)))
+            let started = json["startedAt"]
+                .as_u64()
+                .map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
+            alive.contains(&pid).then_some((id, (pid, name, started)))
         })
         .collect()
 }
@@ -1171,6 +1275,42 @@ mod tests {
     }
 
     #[test]
+    fn utc_timestamps_parse() {
+        let t = parse_utc("2026-12-29T09:57:25.262Z").unwrap();
+        let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs, 1_798_538_245);
+        assert_eq!(parse_utc("bukan waktu"), None);
+    }
+
+    #[test]
+    fn numbered_folder_takes_the_only_transcript_born_with_it() {
+        let born = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let at = |s, p: &str| {
+            (
+                SystemTime::UNIX_EPOCH + Duration::from_secs(s),
+                PathBuf::from(p),
+            )
+        };
+        let later = SystemTime::UNIX_EPOCH + Duration::from_secs(1004);
+        let found = |starts: &[_], births: &[_]| transcript_born_with(starts, born, births);
+        assert_eq!(
+            found(&[at(1006, "a"), at(900, "b")], &[born]),
+            Some("a".into())
+        );
+        assert_eq!(
+            found(&[at(1006, "a"), at(1009, "b")], &[born]),
+            None,
+            "dua calon"
+        );
+        assert_eq!(found(&[at(1030, "a")], &[born]), None, "terlalu jauh");
+        assert_eq!(
+            found(&[at(1006, "a")], &[born, later]),
+            None,
+            "milik folder berikutnya"
+        );
+    }
+
+    #[test]
     fn claude_sessions_are_named_live_or_ended() {
         let tmp = TempDir::new().unwrap();
         let claude = tmp.path().join(".claude");
@@ -1189,7 +1329,14 @@ mod tests {
         fs::create_dir_all(claude.join("sessions")).unwrap();
         fs::write(
             claude.join("sessions/42.json"),
-            format!(r#"{{"pid":42,"sessionId":"{live}","name":"Riset"}}"#),
+            format!(
+                r#"{{"pid":42,"sessionId":"{live}","name":"Riset","startedAt":{}}}"#,
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+                    + 500
+            ),
         )
         .unwrap();
         // Berkas sesi yang prosesnya sudah tidak ada tidak dihitung.
@@ -1241,7 +1388,11 @@ mod tests {
             })
         );
         assert!(e.users.is_empty());
-        assert_eq!(h.session, None, "folder tanpa ID sesi");
+        // `s/<angka>` dikenali dari waktu lahirnya: dibuat saat sesi 42 mulai.
+        assert!(matches!(
+            h.session,
+            Some(AgentSession::Live { pid: 42, .. })
+        ));
 
         // Ada proses claude yang tidak terdaftar: bisa saja pemiliknya.
         let (_, e, _) = judge(&[claude_proc(42), claude_proc(77)]);

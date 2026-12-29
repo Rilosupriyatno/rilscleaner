@@ -54,7 +54,8 @@ tercentang. Badge ini penilaian otomatis: "tidak terdeteksi" bukan berarti pasti
 
 Di Sisa Agent, folder milik sesi Claude Code diberi judul sesinya dari `~/.claude`: **Sesi aktif**
 (masih berjalan, Hati-hati), **Sesi selesai** (Aman setelah 1 jam diam), atau **Sesi tidak
-dikenali** (folder yang namanya tidak memuat ID sesi; Aman setelah 24 jam diam).
+dikenali** (Aman setelah 24 jam diam). Folder `s/<angka>` yang namanya tanpa ID sesi dicocokkan
+dari waktu dibuatnya dengan waktu mulai sesi dan transkripnya.
 
 File yang sedang dibuka proses diberi label nama dan PID-nya. File terpilih juga bisa dikirim ke
 perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.
@@ -62,6 +63,7 @@ perangkat lain lewat Tailscale (Taildrop), bila Tailscale terpasang.
 ### Monitor
 
 - Proses beserta RAM, CPU, GPU, port yang didengarkan, induk, dan perintahnya.
+- Kartu CPU, RAM, GPU, dan **Penyimpanan** (terpakai dan tersedia di disk folder home), masing-masing dengan grafik riwayat.
 - Filter **Aman**, **Sisa agent**, **Yatim**, **Auto-start**, **Latar belakang**, dan **Tidak dikenal**.
 - **Hentikan** paksa per proses, yang dicentang, atau semua yang terfilter (maksimal 50). Proses diminta berhenti dulu, baru
   dimatikan paksa.

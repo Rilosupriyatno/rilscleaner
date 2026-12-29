@@ -5,7 +5,7 @@ use super::{
     AMBER, BACKGROUND, BADGE_WIDTH, BORDER, Confirm, DIM, PANEL, RADIUS, RAISED, RED, TEAL, TEXT,
     Toast, ToastKind, level_summary, list, paint_badge, verdict_lines, verdict_tooltip,
 };
-use crate::procs::{KillOutcome, ProcFlags, ProcInfo, Sampler, Snapshot, kill_process};
+use crate::procs::{KillOutcome, ProcFlags, ProcInfo, Sampler, Snapshot, Storage, kill_process};
 use crate::util::human_size;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use std::cmp::Ordering;
@@ -483,6 +483,7 @@ pub struct Monitor {
     cpu: History,
     mem: History,
     gpu: History,
+    disk: History,
     view: View,
     /// Urutan baris terakhir; dibekukan selama kursor di atas tabel supaya
     /// baris tidak berpindah tepat saat user akan mengklik.
@@ -518,6 +519,7 @@ impl Monitor {
             cpu: History::default(),
             mem: History::default(),
             gpu: History::default(),
+            disk: History::default(),
             view: View {
                 filter: Filter::All,
                 query: String::new(),
@@ -550,6 +552,9 @@ impl Monitor {
             };
             self.cpu.push(s.cpu_total / 100.0);
             self.mem.push(mem_fraction(&s));
+            if let Some(disk) = s.storage {
+                self.disk.push(disk_fraction(disk));
+            }
             if let Some(gpu) = s.gpu_total {
                 self.gpu.push(gpu / 100.0);
             }
@@ -707,7 +712,7 @@ impl Monitor {
 
     fn cards(&self, ui: &mut egui::Ui, s: &Snapshot) {
         let gap = 14.0;
-        let width = (ui.available_width() - 2.0 * gap) / 3.0;
+        let width = (ui.available_width() - 3.0 * gap) / 4.0;
         let (area, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), CARD_HEIGHT), Sense::hover());
         let card = |i: usize| {
@@ -739,6 +744,18 @@ impl Monitor {
             None => "tidak terbaca di komputer ini",
         };
         paint_card(painter, card(2), "GPU", &value, detail, &self.gpu);
+        let (value, detail) = match s.storage {
+            Some(d) => (
+                format!("{:.0}%", disk_fraction(d) * 100.0),
+                format!(
+                    "{} tersedia dari {}",
+                    human_size(d.available),
+                    human_size(d.total)
+                ),
+            ),
+            None => ("—".into(), "tidak terbaca di komputer ini".into()),
+        };
+        paint_card(painter, card(3), "Penyimpanan", &value, &detail, &self.disk);
     }
 
     /// Chip filter dan kotak cari; `true` bila pilihan berubah.
@@ -879,6 +896,14 @@ impl Monitor {
             },
         );
         clicked
+    }
+}
+
+fn disk_fraction(d: Storage) -> f32 {
+    if d.total == 0 {
+        0.0
+    } else {
+        (d.used() as f64 / d.total as f64) as f32
     }
 }
 
