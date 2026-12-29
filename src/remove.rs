@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 
 use crate::safety::is_protected_path;
 
-/// Alasan di `RemoveReport::failed` bila penghapusan permanen butuh hak admin;
+/// Alasan di `RemoveReport::failed` bila penghapusan butuh hak admin;
 /// path seperti ini bisa diteruskan ke [`remove_paths_elevated`].
 pub const PERMISSION_DENIED: &str = "izin ditolak";
 
@@ -31,7 +31,7 @@ pub struct RemoveReport {
 /// Hapus setiap path; yang dilindungi ditolak dan sisanya tetap diproses.
 pub fn remove_paths(paths: &[PathBuf], mode: RemoveMode) -> RemoveReport {
     remove_with(paths, |p| match mode {
-        RemoveMode::Trash => trash::delete(p).map_err(|e| e.to_string()),
+        RemoveMode::Trash => trash::delete(p).map_err(|e| trash_reason(&e)),
         RemoveMode::Permanent => remove_permanently(p).map_err(|e| io_reason(&e)),
     })
 }
@@ -77,6 +77,48 @@ fn checked_target(p: &Path) -> Result<PathBuf, &'static str> {
         Some(reason) => Err(reason),
         None => Ok(target),
     }
+}
+
+/// [`PERMISSION_DENIED`] hanya bila OS memang menolak karena hak akses file.
+/// Kegagalan lain, termasuk Finder yang tidak boleh dikendalikan (-1743) atau
+/// dibatalkan user (-128), tidak akan tertolong oleh hak admin.
+fn trash_reason(e: &trash::Error) -> String {
+    if is_access_denied(e) {
+        PERMISSION_DENIED.to_string()
+    } else {
+        e.to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_access_denied(e: &trash::Error) -> bool {
+    // Kode keluar osascript selalu 1; kode aslinya ada di akhir pesan.
+    const CODES: [&str; 4] = ["(-5000)", "(-54)", "(-61)", "(-10004)"];
+    let (trash::Error::Os { description, .. } | trash::Error::Unknown { description }) = e else {
+        return false;
+    };
+    CODES
+        .iter()
+        .any(|code| description.trim_end().ends_with(code))
+}
+
+#[cfg(windows)]
+fn is_access_denied(e: &trash::Error) -> bool {
+    const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    matches!(
+        e,
+        trash::Error::Os {
+            code: E_ACCESSDENIED | ERROR_ACCESS_DENIED,
+            ..
+        }
+    )
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn is_access_denied(e: &trash::Error) -> bool {
+    matches!(e, trash::Error::FileSystem { source, .. }
+        if source.kind() == ErrorKind::PermissionDenied)
 }
 
 fn io_reason(e: &std::io::Error) -> String {
@@ -629,5 +671,25 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(report.failed, [(file, PERMISSION_DENIED.to_string())]);
         assert_eq!(report.freed_bytes, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_file_permission_errors_from_finder_count_as_denied() {
+        let reason = |text: &str| {
+            trash_reason(&trash::Error::Os {
+                code: 1,
+                description: format!("stderr: execution error: Finder got an error: {text}\n"),
+            })
+        };
+        assert_eq!(reason("Izin tidak cukup. (-5000)"), PERMISSION_DENIED);
+        for other in [
+            "Not authorized to send Apple events to Finder. (-1743)",
+            "User canceled. (-128)",
+            "AppleEvent timed out. (-1712)",
+            "Can't get POSIX file \"/x (-5000)/a\". (-1728)",
+        ] {
+            assert_ne!(reason(other), PERMISSION_DENIED, "{other}");
+        }
     }
 }

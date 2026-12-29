@@ -165,6 +165,7 @@ fn begin(app: InstalledApp, apps: Arc<Vec<InstalledApp>>, leftovers: Vec<PathBuf
         note,
         lines: vec![command],
         permanent: None,
+        consent: None,
         ok_label: "Jalankan".into(),
         busy: Busy {
             text: "Menunggu uninstaller resmi selesai…",
@@ -173,7 +174,8 @@ fn begin(app: InstalledApp, apps: Arc<Vec<InstalledApp>>, leftovers: Vec<PathBuf
         next: Box::new(move |_, stop_waiting| {
             // Sebagian uninstaller sudah "selesai" padahal jendelanya masih ada.
             let note = match run_uninstaller(&app, stop_waiting) {
-                Ok(()) => "Lanjutkan hanya bila jendela uninstaller sudah selesai.".into(),
+                Ok(false) => "Lanjutkan hanya bila jendela uninstaller sudah selesai.".into(),
+                Ok(true) => "Uninstaller selesai. Mulai ulang Windows untuk menuntaskannya.".into(),
                 Err(e) => format!(
                     "Peringatan: {e:#}. Melanjutkan berarti menghapus paksa walau aplikasinya \
                      mungkin masih terpasang."
@@ -200,23 +202,7 @@ fn ask_remaining(
         return Step::End(ToastKind::Info, text.trim_end().into());
     }
     let procs = processes();
-    let (mut kills, mut untouched) = (Vec::new(), Vec::new());
-    for p in own_processes(app, claimed, &procs) {
-        if p.flags.protected {
-            untouched.push(format!(
-                "Tetap berjalan (dilindungi): {} (PID {})",
-                p.name, p.pid
-            ));
-        } else {
-            kills.push(Kill {
-                target: Target {
-                    key: key(p),
-                    name: p.name.clone(),
-                },
-                paths: Vec::new(),
-            });
-        }
-    }
+    let (kills, untouched) = stop_targets(app, claimed, &procs, &paths);
     let notes = [Some(note.to_string()), place];
     let notes: Vec<String> = notes
         .into_iter()
@@ -239,6 +225,40 @@ fn ask_remaining(
             paths.iter().filter(claimed).map(reject).collect()
         }),
     }))
+}
+
+/// Proses `app` yang dihentikan sebelum `paths` dihapus, dan keterangan untuk
+/// yang dibiarkan. Bila lokasinya ditolak saat diperiksa ulang, aplikasinya
+/// tetap berjalan.
+fn stop_targets(
+    app: &InstalledApp,
+    claimed: bool,
+    procs: &[ProcInfo],
+    paths: &[PathBuf],
+) -> (Vec<Kill>, Vec<String>) {
+    let location: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| **path == app.location)
+        .cloned()
+        .collect();
+    let (mut kills, mut untouched) = (Vec::new(), Vec::new());
+    for p in own_processes(app, claimed, procs) {
+        if p.flags.protected {
+            untouched.push(format!(
+                "Tetap berjalan (dilindungi): {} (PID {})",
+                p.name, p.pid
+            ));
+        } else {
+            kills.push(Kill {
+                target: Target {
+                    key: key(p),
+                    name: p.name.clone(),
+                },
+                paths: location.clone(),
+            });
+        }
+    }
+    (kills, untouched)
 }
 
 fn with_sizes(paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
@@ -1032,5 +1052,66 @@ mod tests {
         assert!(orphans.checked().is_empty());
         tab.panel = Panel::Orphans(orphans);
         draw(&mut tab);
+    }
+
+    #[test]
+    fn app_is_stopped_only_together_with_its_location() {
+        let (_dir, apps, [own, _]) = fixture();
+        let app = &apps[0];
+        let procs = [ProcInfo {
+            pid: 9,
+            exe: Some(app.location.join("Contents/MacOS/x")),
+            ..Default::default()
+        }];
+        let paths = deletable(app, &apps, std::slice::from_ref(&own));
+        assert!(paths.contains(&own));
+        let (kills, _) = stop_targets(app, false, &procs, &paths);
+        // `Plan` melewati proses yang semua path-nya ditolak pemeriksaan ulang.
+        assert_eq!(kills[0].paths, std::slice::from_ref(&app.location));
+    }
+
+    /// Pencopotan sungguhan atas aplikasi buatan di folder sementara: proses,
+    /// Finder, dan Trash asli. Item ujinya dihapus lagi dari Trash.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "memakai Finder dan Trash sungguhan"]
+    fn e2e_dummy_app_is_stopped_and_trashed_with_its_leftover() {
+        use super::super::flow::e2e::{approve, take_from_trash, watch};
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let name = format!("Rilsdummy{}", std::process::id());
+        let id = format!("com.example.{}", name.to_lowercase());
+        let location = root.join(format!("Applications/{name}.app"));
+        let caches = root.join("Library/Caches");
+        let leftover = caches.join(&id);
+        std::fs::create_dir_all(location.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("cache.bin"), vec![0; 4096]).unwrap();
+        let program = location.join("Contents/MacOS/dummy");
+        // Salinan program sistem ditolak macOS, jadi dibuat sendiri.
+        let source = root.join("dummy.c");
+        let code = "#include <unistd.h>\nint main(void) { sleep(600); return 0; }\n";
+        std::fs::write(&source, code).unwrap();
+        let mut cc = Command::new("cc");
+        let compiled = cc.arg(&source).arg("-o").arg(&program).status();
+        assert!(compiled.unwrap().success());
+        let running = watch(&mut Command::new(&program));
+
+        let app = app(&name, &id, &location);
+        let found = find_leftovers(&app, &[caches]);
+        assert_eq!(found, std::slice::from_ref(&leftover));
+        let mut flow = Flow::new(&egui::Context::default());
+        let apps = Arc::new(vec![app.clone()]);
+        flow.start(Busy::new("x"), move |_| begin(app, apps, found));
+        let (lines, outcome) = approve(&mut flow, false);
+        println!("dialog: {lines:#?}\nhasil: {:#?}", outcome.report);
+        println!("proses: {:?}", outcome.kills);
+        let trashed = [&location, &leftover].map(|p| take_from_trash(p));
+        assert!(lines[0].starts_with("Hentikan: dummy"));
+        assert_eq!(outcome.kills.len(), 1);
+        println!("status keluar: {:?}", running.join().unwrap());
+        assert!(!location.exists() && !leftover.exists());
+        assert_eq!(trashed, [true, true]);
     }
 }

@@ -611,6 +611,7 @@ impl Monitor {
             ),
             lines: procs.iter().map(|p| describe(p)).collect(),
             permanent: None,
+            consent: None,
             ok_label: "Hentikan Paksa".into(),
             on_ok: Box::new(move |_| {
                 let _ = tx.send(KillMessage::Started(

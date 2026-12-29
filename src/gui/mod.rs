@@ -114,6 +114,8 @@ pub struct Confirm {
     pub lines: Vec<String>,
     /// Nilai awal pilihan "Hapus permanen"; `None` bila tidak ditampilkan.
     pub permanent: Option<bool>,
+    /// Pernyataan yang harus dicentang dulu sebelum tombol setuju aktif.
+    pub consent: Option<&'static str>,
     pub ok_label: String,
     /// Dipanggil sekali di thread UI saat user setuju, dengan isi pilihan
     /// "Hapus permanen". Kerja lambat harus dipindah ke thread latar.
@@ -123,6 +125,7 @@ pub struct Confirm {
 struct OpenConfirm {
     confirm: Confirm,
     permanent: bool,
+    consented: bool,
     /// Fokus awal sudah diberikan ke "Batal".
     focused: bool,
 }
@@ -131,6 +134,7 @@ impl OpenConfirm {
     fn new(confirm: Confirm) -> Self {
         OpenConfirm {
             permanent: confirm.permanent.unwrap_or(false),
+            consented: confirm.consent.is_none(),
             confirm,
             focused: false,
         }
@@ -187,6 +191,10 @@ impl OpenConfirm {
                 "Hapus permanen (tidak bisa dikembalikan)",
             );
         }
+        if let Some(text) = c.consent {
+            ui.add_space(6.0);
+            checkbox(ui, &mut self.consented, text);
+        }
         ui.add_space(12.0);
         // Tinggi dibatasi: tanpa ini dialog mempertahankan tinggi dialog sebelumnya.
         let buttons = vec2(ui.available_width(), 34.0);
@@ -199,7 +207,7 @@ impl OpenConfirm {
             )
             .fill(Color32::from_rgb(0xc8, 0x36, 0x3c))
             .min_size(vec2(130.0, 34.0));
-            let ok = ui.add(ok).clicked();
+            let ok = ui.add_enabled(self.consented, ok).clicked();
             let cancel = ui.add(egui::Button::new("Batal").min_size(vec2(90.0, 34.0)));
             // Area baru dinonaktifkan selama satu frame pengukuran.
             if !self.focused && cancel.enabled() {
@@ -557,6 +565,7 @@ mod tests {
             note: String::new(),
             lines: vec!["node".into()],
             permanent: Some(false),
+            consent: None,
             ok_label: "Hentikan".into(),
             on_ok: Box::new(move |permanent| called.set(Some(permanent))),
         })
@@ -591,6 +600,51 @@ mod tests {
             assert_eq!(called.get(), None);
             assert!(!dialog.permanent);
         }
+    }
+
+    /// Titik tengah tulisan `text` yang digambar.
+    fn position_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
+        let found = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("{text} tidak digambar"))
+    }
+
+    #[test]
+    fn consent_must_be_ticked_before_the_button_works() {
+        const CONSENT: &str = "Hapus permanen sebagai admin";
+        let ctx = egui::Context::default();
+        let mut confirm = open(&Rc::default()).confirm;
+        confirm.title = "Gagal".into();
+        confirm.permanent = None;
+        confirm.consent = Some(CONSENT);
+        let mut dialog = OpenConfirm::new(confirm);
+        let mut click = |text: &str| {
+            let mut answer = None;
+            let mut run = |events| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| answer = answer.or(dialog.show(ctx)))
+            };
+            run(Vec::new());
+            let pos = position_of(&run(Vec::new()).shapes, text);
+            run(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            answer
+        };
+        assert_eq!(click("Hentikan"), None);
+        assert_eq!(click(CONSENT), None);
+        assert_eq!(click("Hentikan"), Some(Answer::Ok));
     }
 
     #[test]

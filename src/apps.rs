@@ -1083,8 +1083,8 @@ pub fn removable_paths(app: &InstalledApp, leftovers: &[PathBuf]) -> Vec<PathBuf
 /// `stop_waiting` diset; uninstaller-nya sendiri tidak pernah dimatikan.
 ///
 /// Sebagian uninstaller bekerja lewat proses lain, jadi `Ok` belum tentu berarti
-/// aplikasinya sudah hilang.
-pub fn run_uninstaller(app: &InstalledApp, stop_waiting: &AtomicBool) -> anyhow::Result<()> {
+/// aplikasinya sudah hilang. `true` bila Windows perlu dimulai ulang.
+pub fn run_uninstaller(app: &InstalledApp, stop_waiting: &AtomicBool) -> anyhow::Result<bool> {
     let text = app.uninstaller.as_deref().unwrap_or_default();
     let mut command = uninstall_process(text).context("perintah uninstaller tidak bisa dibaca")?;
     crate::util::hide_console(&mut command);
@@ -1096,10 +1096,11 @@ pub fn run_uninstaller(app: &InstalledApp, stop_waiting: &AtomicBool) -> anyhow:
         .context("uninstaller tidak bisa dijalankan")?;
     loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                bail!("uninstaller gagal atau dibatalkan ({status})");
-            }
-            return Ok(());
+            return match status.code() {
+                Some(code) if needs_restart(code) => Ok(true),
+                Some(0) => Ok(false),
+                _ => bail!("uninstaller gagal atau dibatalkan ({status})"),
+            };
         }
         if stop_waiting.load(Ordering::Relaxed) {
             // Tetap ditunggu di thread lain agar tidak menjadi zombie.
@@ -1108,6 +1109,12 @@ pub fn run_uninstaller(app: &InstalledApp, stop_waiting: &AtomicBool) -> anyhow:
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// ERROR_SUCCESS_REBOOT_INITIATED dan ERROR_SUCCESS_REBOOT_REQUIRED dari MSI:
+/// berhasil, tetapi baru tuntas setelah Windows dimulai ulang.
+fn needs_restart(code: i32) -> bool {
+    matches!(code, 1641 | 3010)
 }
 
 /// Lewat PowerShell karena `Start-Process` memunculkan UAC bila perlu dan ikut
@@ -2407,6 +2414,13 @@ mod tests {
     }
 
     #[test]
+    fn msi_restart_codes_are_success() {
+        assert!(needs_restart(3010) && needs_restart(1641));
+        // 1602: dibatalkan user; 1603: gagal.
+        assert!(![0, 1602, 1603].into_iter().any(needs_restart));
+    }
+
+    #[test]
     fn splits_uninstall_commands() {
         for (text, program, args) in [
             (
@@ -2440,7 +2454,7 @@ mod tests {
             };
             run_uninstaller(&app, &AtomicBool::new(stop)).map_err(|e| e.to_string())
         };
-        assert_eq!(run("true", false), Ok(()));
+        assert_eq!(run("true", false), Ok(false));
         assert!(run("false", false).unwrap_err().contains("gagal"));
         assert!(run("sleep 2", true).unwrap_err().contains("belum selesai"));
         assert!(run("", false).is_err());

@@ -23,8 +23,8 @@ use crate::util::{human_size, reveal};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MB: u64 = 1024 * 1024;
@@ -393,24 +393,39 @@ fn scan(request: &Request, cancel: &AtomicBool, progress: &AtomicU64) -> Page {
 
 /// Keadaan terbaru artefak yang sama; yang hilang atau bukan artefak lagi tidak
 /// ikut. Lambat, jadi hanya di thread latar.
-fn recheck(mode: Mode, arts: &[Artifact]) -> Vec<Artifact> {
-    let mut now: Vec<Artifact> = if mode == Mode::Agent {
+///
+/// Yang di `attempted` sudah lolos pemeriksaan lalu gagal dihapus. Percobaan itu
+/// sendiri mengubah waktu dan isinya, jadi hanya pemakaian oleh proses yang
+/// dinilai lagi. `leftovers` memindai sisa agent.
+fn recheck(
+    mode: Mode,
+    arts: &[Artifact],
+    attempted: &HashSet<PathBuf>,
+    leftovers: &dyn Fn() -> Vec<Artifact>,
+) -> Vec<Artifact> {
+    let is_dir = |a: &Artifact| a.path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    let idle = |a: &Artifact| Artifact {
+        in_use: false,
+        ..a.clone()
+    };
+    let (tried, arts): (Vec<&Artifact>, Vec<&Artifact>) =
+        arts.iter().partition(|a| attempted.contains(&a.path));
+    let mut now: Vec<Artifact> = if arts.is_empty() {
+        Vec::new()
+    } else if mode == Mode::Agent {
         // Sekaligus menilai ulang waktu ubah tiap sesi.
         let wanted: HashSet<&PathBuf> = arts.iter().map(|a| &a.path).collect();
-        let mut fresh = agent_leftovers();
+        let mut fresh = leftovers();
         fresh.retain(|a| wanted.contains(&a.path));
         fresh
     } else {
-        let same = |a: &&Artifact| match a.kind {
-            ArtifactKind::GlobalCache => a.path.symlink_metadata().is_ok_and(|meta| meta.is_dir()),
+        let same = |a: &&&Artifact| match a.kind {
+            ArtifactKind::GlobalCache => is_dir(a),
             kind => classify_dir(&a.path) == Some(kind),
         };
-        let fresh = |a: &Artifact| Artifact {
-            in_use: false,
-            ..a.clone()
-        };
-        arts.iter().filter(same).map(fresh).collect()
+        arts.iter().filter(same).map(|a| idle(a)).collect()
     };
+    now.extend(tried.into_iter().filter(|a| is_dir(a)).map(idle));
     mark_in_use(&mut now, &processes());
     mark_opened(&mut now);
     now
@@ -433,7 +448,10 @@ fn newly_unsafe(chosen: &[Artifact], now: &[Artifact]) -> Vec<(PathBuf, String)>
 }
 
 fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
-    let rejected = newly_unsafe(&arts, &recheck(mode, &arts));
+    let rejected = newly_unsafe(
+        &arts,
+        &recheck(mode, &arts, &HashSet::new(), &agent_leftovers),
+    );
     let skipped: HashSet<&PathBuf> = rejected.iter().map(|(path, _)| path).collect();
     arts.retain(|a| !skipped.contains(&a.path));
     if arts.is_empty() {
@@ -462,12 +480,26 @@ fn prepare_artifacts(mode: Mode, mut arts: Vec<Artifact>) -> Step {
         kills: Vec::new(),
         untouched: Vec::new(),
         permanent: true,
-        guard: Arc::new(move |paths| {
-            let mut batch = arts.clone();
-            batch.retain(|a| paths.contains(&a.path));
-            newly_unsafe(&batch, &recheck(mode, &batch))
-        }),
+        guard: artifact_guard(mode, arts, agent_leftovers),
     }))
+}
+
+fn artifact_guard(
+    mode: Mode,
+    arts: Vec<Artifact>,
+    leftovers: impl Fn() -> Vec<Artifact> + Send + Sync + 'static,
+) -> Guard {
+    let attempted = Mutex::new(HashSet::new());
+    Arc::new(move |paths| {
+        let mut batch = arts.clone();
+        batch.retain(|a| paths.contains(&a.path));
+        let mut attempted = attempted.lock().unwrap_or_else(|e| e.into_inner());
+        let rejected = newly_unsafe(&batch, &recheck(mode, &batch, &attempted, &leftovers));
+        // Yang lolos langsung dihapus; bila datang lagi, itu percobaan ulang.
+        let refused = |path: &PathBuf| rejected.iter().any(|(p, _)| p == path);
+        attempted.extend(paths.iter().filter(|path| !refused(path)).cloned());
+        rejected
+    })
 }
 
 struct Chosen {
@@ -1277,9 +1309,10 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         write(dir.path().join("Cargo.toml"), "").unwrap();
         let chosen = [art(&target, ArtifactKind::CargoTarget, false)];
-        assert_eq!(recheck(Mode::Build, &chosen).len(), 1);
+        let check = || recheck(Mode::Build, &chosen, &HashSet::new(), &Vec::new);
+        assert_eq!(check().len(), 1);
         std::fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
-        assert!(recheck(Mode::Build, &chosen).is_empty());
+        assert!(check().is_empty());
     }
 
     #[test]
@@ -1388,5 +1421,92 @@ mod tests {
             let font = egui::FontId::proportional(11.0);
             assert!(ctx.fonts(|f| f.has_glyph(&font, '👁')));
         });
+    }
+
+    /// Sesi agent berumur dua jam di `root`, lalu hasil pindainya.
+    #[cfg(unix)]
+    fn old_session(root: &Path) -> (PathBuf, Vec<Artifact>) {
+        let pad = root.join("claude-501/s/123456789012/scratchpad");
+        std::fs::create_dir_all(&pad).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for name in ["a", "b"] {
+            write(pad.join(name), "isi").unwrap();
+        }
+        for path in [pad.join("a"), pad.join("b"), pad.clone()] {
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let arts = leftovers_in(root);
+        assert_eq!(arts.len(), 1);
+        assert!(!arts[0].in_use);
+        (arts[0].path.clone(), arts)
+    }
+
+    #[cfg(unix)]
+    fn leftovers_in(root: &Path) -> Vec<Artifact> {
+        let now = std::time::SystemTime::now();
+        crate::artifacts::agent_leftovers_in(&[root.to_path_buf()], now)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_ignores_only_the_changes_of_its_own_failed_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pad, arts) = old_session(dir.path());
+        let root = dir.path().to_path_buf();
+        let scan = move || leftovers_in(&root);
+        let paths = [pad.clone()];
+        let retried = artifact_guard(Mode::Agent, arts.clone(), scan.clone());
+        assert_eq!(retried(&paths), []);
+        // Terhapus sebagian: waktu ubah foldernya menjadi sekarang.
+        std::fs::remove_file(pad.join("a")).unwrap();
+        assert_eq!(retried(&paths), []);
+        let first = artifact_guard(Mode::Agent, arts, scan);
+        assert_eq!(first(&paths).len(), 1);
+        // Proses yang sungguh memakainya tetap menghentikan percobaan ulang.
+        let _open = std::fs::File::open(pad.join("b")).unwrap();
+        assert_eq!(retried(&paths).len(), 1);
+    }
+
+    /// Skenario tab ini dari Scan sampai Trash dengan `tail` sungguhan yang
+    /// menahan file 600 MB. Item ujinya dihapus lagi dari Trash.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "memakai Finder dan Trash sungguhan"]
+    fn e2e_big_file_held_by_tail_is_found_and_trashed() {
+        use super::super::flow::e2e::{approve, take_from_trash, watch};
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let big = root.join(format!("rilsdummy-{}-big.bin", std::process::id()));
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(600 * MB).unwrap();
+        drop(file);
+        let tail = watch(Command::new("/usr/bin/tail").arg("-f").arg(&big));
+
+        let mut tab = Files::new(&egui::Context::default());
+        tab.root = root.display().to_string();
+        assert_eq!(tab.min_mb, 500);
+        tab.start_scan();
+        while tab.scan.is_some() || tab.openers.is_some() {
+            assert_eq!(tab.poll(), []);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let page = tab.page(Mode::Big);
+        assert_eq!(page.items.len(), 1);
+        let shown = openers_cell(&page.items[0].openers).0;
+        println!("Dipakai oleh: {shown}");
+        assert!(shown.starts_with("tail ("));
+        page.items[0].checked = true;
+        tab.start_delete();
+        let (lines, outcome) = approve(&mut tab.flow, false);
+        println!("dialog: {lines:#?}\nhasil: {:#?}", outcome.report);
+        println!("proses: {:?}", outcome.kills);
+        let trashed = take_from_trash(&big);
+        assert!(lines[0].starts_with("Hentikan: tail (PID "));
+        assert_eq!(outcome.kills.len(), 1);
+        println!("status keluar tail: {:?}", tail.join().unwrap());
+        assert!(!big.exists());
+        assert!(trashed);
     }
 }

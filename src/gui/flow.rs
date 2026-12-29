@@ -4,7 +4,9 @@
 use super::monitor::{RepaintOnDrop, Target, key, kill_all, result_toasts};
 use super::{Confirm, Toast, ToastKind};
 use crate::procs::{KillOutcome, ProcInfo, Sampler, kill_process};
-use crate::remove::{RemoveMode, RemoveReport, remove_paths, remove_paths_elevated};
+use crate::remove::{
+    PERMISSION_DENIED, RemoveMode, RemoveReport, path_size, remove_paths, remove_paths_elevated,
+};
 use crate::util::human_size;
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -15,6 +17,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const ADMIN_CONSENT: &str = "Hapus permanen sebagai admin";
 const MAX_FAILURE_TOASTS: usize = 3;
 pub(super) const TRASH: &str = if cfg!(windows) {
     "Recycle Bin"
@@ -98,6 +101,8 @@ pub(super) struct Ask {
     pub lines: Vec<String>,
     /// Nilai awal pilihan "Hapus permanen"; `None` bila tidak ditawarkan.
     pub permanent: Option<bool>,
+    /// Pernyataan yang wajib dicentang sebelum tombol setuju aktif.
+    pub consent: Option<&'static str>,
     pub ok_label: String,
     pub busy: Busy,
     pub next: Next,
@@ -215,6 +220,7 @@ impl Flow {
             note: ask.note,
             lines: ask.lines,
             permanent: ask.permanent,
+            consent: ask.consent,
             ok_label: ask.ok_label,
             on_ok: Box::new(move |permanent| {
                 let _ = tx.send((next, busy, permanent));
@@ -388,17 +394,18 @@ fn is_missing(path: &Path) -> bool {
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Kegagalan Trash tidak menyebut sebabnya dengan seragam, jadi tawarannya
-/// berlaku untuk semua yang gagal dan masih ada.
+/// Hanya untuk yang masih ada dan gagal karena hak akses. Menghitung ukuran,
+/// jadi panggil dari thread latar.
 fn elevation_offer(report: &RemoveReport, guard: Guard) -> Option<Ask> {
     let left: Vec<&(PathBuf, String)> = report
         .failed
         .iter()
-        .filter(|(path, _)| !is_missing(path))
+        .filter(|(path, why)| why == PERMISSION_DENIED && !is_missing(path))
         .collect();
     if left.is_empty() {
         return None;
     }
+    let total = left.iter().map(|(path, _)| path_size(path)).sum();
     let plan = Plan {
         batches: vec![left.iter().map(|(path, _)| path.clone()).collect()],
         kills: Vec::new(),
@@ -407,14 +414,23 @@ fn elevation_offer(report: &RemoveReport, guard: Guard) -> Option<Ask> {
     Some(Ask {
         title: format!("{} item gagal dihapus", left.len()),
         note: format!(
-            "Coba dengan izin admin? Item ini akan dihapus PERMANEN, tidak lewat {TRASH}. \
-             Sistem akan meminta kata sandi atau persetujuan."
+            "Total {}. Coba dengan izin admin? Item ini akan dihapus PERMANEN, tidak lewat {TRASH}. \
+             Sistem akan meminta kata sandi atau persetujuan.",
+            human_size(total)
         ),
         lines: left
             .iter()
-            .map(|(path, why)| format!("{}  ·  {why}", path.display()))
+            .map(|(path, why)| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!(
+                    "{}  ·  {why}  ·  {}",
+                    name.to_string_lossy(),
+                    path.display()
+                )
+            })
             .collect(),
         permanent: None,
+        consent: Some(ADMIN_CONSENT),
         ok_label: "Coba dengan izin admin".into(),
         busy: Busy::new("Menghapus dengan izin admin…"),
         next: Box::new(move |_, _| {
@@ -424,7 +440,7 @@ fn elevation_offer(report: &RemoveReport, guard: Guard) -> Option<Ask> {
 }
 
 fn remove_elevated(paths: &[PathBuf]) -> RemoveReport {
-    let sizes: Vec<u64> = paths.iter().map(|p| crate::remove::path_size(p)).collect();
+    let sizes: Vec<u64> = paths.iter().map(|p| path_size(p)).collect();
     let error = remove_paths_elevated(paths).err();
     let reason = error.map_or("masih ada setelah dihapus".into(), |e| format!("{e:#}"));
     let mut report = RemoveReport::default();
@@ -497,6 +513,7 @@ pub(super) fn ask_delete(d: Deletion) -> Ask {
         note,
         lines,
         permanent: Some(d.permanent),
+        consent: None,
         ok_label: ok_label.into(),
         busy: Busy::new("Menghapus…"),
         next: Box::new(move |permanent, _| plan.delete(permanent)),
@@ -550,6 +567,61 @@ pub(super) fn kills_for(
         }
     }
     (kills, untouched)
+}
+
+/// Alat bantu tes ujung ke ujung dengan proses, Finder, dan Trash sungguhan.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) mod e2e {
+    use super::*;
+    use std::process::{Command, ExitStatus};
+    use std::time::{Duration, Instant};
+
+    /// Jalankan proses dan langsung tuai saat berakhir.
+    pub fn watch(command: &mut Command) -> JoinHandle<ExitStatus> {
+        let quiet = command.stdout(std::process::Stdio::null());
+        let mut child = quiet.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "proses uji tidak jalan"
+        );
+        std::thread::spawn(move || child.wait().unwrap())
+    }
+
+    /// Setujui dialog berikutnya; memberi isi daftarnya dan hasil aksinya.
+    pub fn approve(flow: &mut Flow, permanent: bool) -> (Vec<String>, Box<Outcome>) {
+        let start = Instant::now();
+        let mut lines = None;
+        while start.elapsed() < Duration::from_secs(120) {
+            match flow.poll() {
+                Some(Event::Done(outcome)) => return (lines.unwrap(), outcome),
+                Some(Event::Toast(toast)) => panic!("{}", toast.text),
+                Some(Event::Blocked(why)) => panic!("{why}"),
+                None => {}
+            }
+            if let Some(confirm) = flow.confirm() {
+                assert_eq!(confirm.permanent, Some(permanent));
+                lines = Some(confirm.lines);
+                (confirm.on_ok)(permanent);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("tidak selesai");
+    }
+
+    /// Hapus permanen item uji bernama sama dari Trash; `false` bila tidak ada.
+    pub fn take_from_trash(original: &Path) -> bool {
+        let name = original.file_name().unwrap();
+        assert!(name.to_string_lossy().to_lowercase().contains("rilsdummy"));
+        let path = dirs::home_dir().unwrap().join(".Trash").join(name);
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        println!("di Trash: {} -> {removed:?}", path.display());
+        removed.is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -636,16 +708,35 @@ mod tests {
     fn elevation_is_offered_only_for_what_still_exists() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("ada");
-        std::fs::write(&left, "x").unwrap();
+        std::fs::write(&left, vec![0; 2048]).unwrap();
         let mut report = RemoveReport::default();
         let missing = dir.path().join("hilang");
-        report.failed.push((missing, "tidak ditemukan".into()));
+        report.failed.push((missing, PERMISSION_DENIED.into()));
         assert!(elevation_offer(&report, accept()).is_none());
-        report.failed.push((left.clone(), "ditolak Finder".into()));
+        report.failed.push((left.clone(), PERMISSION_DENIED.into()));
         let ask = elevation_offer(&report, accept()).unwrap();
         assert_eq!(ask.lines.len(), 1);
-        assert!(ask.lines[0].contains("ditolak Finder"));
+        assert!(ask.lines[0].contains(PERMISSION_DENIED));
+        assert!(ask.note.contains("Total 2.0 KB"), "{}", ask.note);
         assert!(ask.note.contains("PERMANEN") && ask.permanent.is_none());
+    }
+
+    #[test]
+    fn elevation_needs_permission_denied_and_explicit_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let [generic, denied] = ["umum", "ditolak"].map(|name| dir.path().join(name));
+        std::fs::write(&generic, "x").unwrap();
+        std::fs::write(&denied, "x").unwrap();
+        let mut report = RemoveReport::default();
+        report
+            .failed
+            .push((generic, "Finder tidak menjawab".into()));
+        assert!(elevation_offer(&report, accept()).is_none());
+        report.failed.push((denied, PERMISSION_DENIED.into()));
+        let ask = elevation_offer(&report, accept()).unwrap();
+        assert_eq!(ask.lines.len(), 1);
+        assert!(ask.lines[0].starts_with("ditolak  ·"));
+        assert_eq!(ask.consent, Some("Hapus permanen sebagai admin"));
     }
 
     #[test]
@@ -732,6 +823,7 @@ mod tests {
                 note: String::new(),
                 lines: Vec::new(),
                 permanent: None,
+                consent: None,
                 ok_label: "Ya".into(),
                 busy: Busy::new("x"),
                 next: Box::new(move |_, _| Step::End(ToastKind::Info, text.into())),
