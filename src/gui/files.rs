@@ -1550,6 +1550,7 @@ mod tests {
     }
 
     /// Satu kelompok, tertua dulu, semuanya sudah diperiksa dan lama tidak diubah.
+    #[cfg(unix)]
     fn old_group(paths: &[&str]) -> Page {
         let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         let openers = files.iter().map(|p| (p.clone(), Vec::new())).collect();
@@ -1566,10 +1567,13 @@ mod tests {
         page
     }
 
+    #[cfg(unix)]
     fn checked(page: &Page) -> Vec<bool> {
         page.items.iter().map(|i| i.checked).collect()
     }
 
+    // Path contoh bergaya Unix (`/home`, `Library/Caches`).
+    #[cfg(unix)]
     #[test]
     fn copies_in_managed_folders_are_listed_but_not_preselected() {
         let mut page = old_group(&[
@@ -1587,6 +1591,8 @@ mod tests {
         assert_eq!(checked(&page), [false; 3]);
     }
 
+    // Path contoh bergaya Unix (`/home`, `Library/Caches`).
+    #[cfg(unix)]
     #[test]
     fn the_kept_copy_is_never_in_a_cache() {
         let cache = "/home/saya/Library/Caches/x/a.bin";

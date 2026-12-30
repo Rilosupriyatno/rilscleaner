@@ -1344,6 +1344,8 @@ mod tests {
         assert_eq!(kills[0].paths, std::slice::from_ref(&app.location));
     }
 
+    // Sisa contoh bergaya macOS (`Library/Caches`).
+    #[cfg(unix)]
     #[test]
     fn select_safe_ticks_only_safe_leftovers() {
         let ctx = egui::Context::default();
@@ -1436,10 +1438,15 @@ mod tests {
         };
         let old = SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
         for path in [&file, &path] {
-            std::fs::File::open(path)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
+            let mut open = std::fs::File::options();
+            open.read(true);
+            // Windows hanya membuka folder dengan FILE_FLAG_BACKUP_SEMANTICS.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                open.write(true).custom_flags(0x0200_0000);
+            }
+            open.open(path).unwrap().set_modified(old).unwrap();
         }
         assert!(judge(&[]).verdict.is_safe());
         assert_eq!(judge(&[]).size, 3);
